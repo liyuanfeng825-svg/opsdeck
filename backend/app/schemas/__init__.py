@@ -19,6 +19,7 @@ from .transfer import (
     DirectUploadGrant, DirectUploadActionReq, DirectUploadControlResp,
     DirectUploadTicket, DirectUploadReceipt, DirectUploadSegment,
     TransferItem, TransferTask, DownloadReq, DirectDownloadGrant,
+    DirectDownloadActionReq, DirectDownloadStatus,
     TransferOperation,
     TransferType,
 )
@@ -46,7 +47,7 @@ __all__ = [
     "DirectUploadReceipt",
     "DirectUploadSegment",
     "TransferItem", "TransferTask", "DownloadReq", "TransferOperation",
-    "DirectDownloadGrant",
+    "DirectDownloadGrant", "DirectDownloadActionReq", "DirectDownloadStatus",
     "TransferType",
     "ExecBatchReq", "ExecBatchStatus", "ExecBatchTask", "ExecCreateResp",
     "ExecMode", "ExecScript", "ExecScriptResult", "ExecScriptStatus",

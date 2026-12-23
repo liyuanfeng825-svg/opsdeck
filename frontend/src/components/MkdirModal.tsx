@@ -1,4 +1,5 @@
 import { useState, type FormEvent } from "react";
+import { validateEntryName } from "../utils/pathValidation";
 import { Modal } from "./Modal";
 
 interface MkdirModalProps {
@@ -19,12 +20,9 @@ export function MkdirModal({
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const value = name.trim();
-    if (!value) {
-      setError("目录名称不能为空");
-      return;
-    }
-    if (value === "." || value === ".." || /[\\/]/.test(value)) {
-      setError("目录名称不能包含路径分隔符");
+    const nameError = validateEntryName(value, "目录名称");
+    if (nameError) {
+      setError(nameError);
       return;
     }
 

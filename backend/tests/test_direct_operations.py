@@ -13,7 +13,7 @@ from app.schemas import (
 )
 from app.services import SSHCredentials, session_store
 from app.services.remote_commands import RemoteCommandResult
-from app.services.transfer_routes import DirectTransferReadiness
+from app.services.transfer_capabilities import DirectTransferReadiness
 from app.services.transfers import TransferService
 from tests.test_transfer import (
     RecordingDirectExecutor,
@@ -88,49 +88,26 @@ class DirectBatchTransferTests(unittest.TestCase):
                     )
                 )
 
-            if arguments[0] == "tar" and "-cf" in arguments:
-                archive = self.source_root / arguments[
-                    arguments.index("-cf") + 1
-                ].lstrip("/")
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                parent = self.source_root / arguments[
-                    arguments.index("-C") + 1
-                ].lstrip("/")
-                names = arguments[arguments.index("--") + 1 :]
-                with tarfile.open(archive, "w:gz") as packed:
-                    for name in names:
-                        packed.add(parent / name, arcname=name)
-                total = sum(
-                    (parent / name).stat().st_size
-                    for name in names
-                )
-                report(max(1, total // 2))
-                report(total)
-            elif arguments[0] == "rsync":
-                source_archive = self.source_root / arguments[-2].lstrip("/")
-                destination = arguments[-1]
-                _, target_path = destination.split(":", 1)
-                target_archive = self.target_root / target_path.lstrip("/")
-                target_archive.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_archive, target_archive)
-                total = target_archive.stat().st_size
-                report(max(1, total // 2))
-                report(total)
-            elif arguments[0] == "tar" and "--extract" in arguments:
-                source_archive = self.target_root / arguments[
-                    arguments.index("--file") + 1
-                ].lstrip("/")
-                destination = self.target_root / arguments[
-                    arguments.index("--directory") + 1
-                ].lstrip("/")
-                destination.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(source_archive, "r:gz") as packed:
-                    packed.extractall(destination)
-                total = len("one") + len("two-two")
-                report(total // 2)
-                report(total)
-            else:
-                self.fail(f"unexpected command: {command}")
+            self.assertEqual(arguments[0], "rsync")
+            separator = arguments.index("--")
+            source_arguments = arguments[separator + 1 : -1]
+            destination = arguments[-1]
+            _, target_path = destination.split(":", 1)
+            target_directory = (
+                self.target_root / target_path.lstrip("/")
+            )
+            target_directory.mkdir(parents=True, exist_ok=True)
+            total = 0
+            for source_argument in source_arguments:
+                source = self.source_root / source_argument.lstrip("/")
+                destination_item = target_directory / source.name
+                if source.is_dir():
+                    shutil.copytree(source, destination_item)
+                else:
+                    shutil.copy2(source, destination_item)
+                total += source.stat().st_size
+            report(max(1, total // 2))
+            report(total)
             return RemoteCommandResult(0)
 
         executor = RecordingDirectExecutor(command_action=execute)
@@ -139,7 +116,7 @@ class DirectBatchTransferTests(unittest.TestCase):
         self.executor = executor
         return executor
 
-    def test_multiple_files_are_packed_once_and_moved_directly(self) -> None:
+    def test_multiple_files_are_staged_with_resumable_rsync_and_moved(self) -> None:
         (self.source_root / "one.txt").write_text("one", encoding="utf-8")
         (self.source_root / "two.log").write_text("two-two", encoding="utf-8")
         executor = self._remote_direct_executor()
@@ -177,33 +154,27 @@ class DirectBatchTransferTests(unittest.TestCase):
         self.assertEqual(task.route, "direct")
         self.assertEqual(task.done_bytes, len("one") + len("two-two"))
         self.assertEqual(task.progress, 100)
-        self.assertEqual(len(executor.calls), 3)
+        self.assertEqual(len(executor.calls), 1)
         self.assertEqual(executor.calls[0][1], "srv-main")
-        self.assertIn("gzip", executor.calls[0][2])
-        self.assertIn("OPSDECK_PACK", executor.calls[0][2])
-        self.assertIn("/tmp/opsdeck-transfer-", executor.calls[0][2])
-        self.assertIn(
-            "receiver@10.0.0.20",
-            executor.calls[1][2],
-        )
-        self.assertIn("/tmp/opsdeck-transfer-", executor.calls[1][2])
-        self.assertEqual(executor.calls[2][1], self.secondary.server.id)
-        self.assertIn("--extract", executor.calls[2][2])
-        self.assertIn("OPSDECK_UNPACK", executor.calls[2][2])
+        command = executor.calls[0][2]
+        self.assertIn("--partial", command)
+        self.assertIn("--append-verify", command)
+        self.assertIn("receiver@10.0.0.20", command)
+        self.assertIn(".opsdeck-transfer-", command)
+        self.assertNotIn("/tmp/", command)
         self.assertEqual(
             [entry[3] for entry in self.observed_progress[::2]],
-            ["pack", "rsync", "unpack"],
+            ["rsync"],
         )
         self.assertEqual(
             [entry[0] for entry in self.observed_progress[::2]],
-            ["packing", "transferring", "unpacking"],
+            ["transferring"],
         )
         for stage, _, progress, _ in self.observed_progress[::2]:
             self.assertGreater(progress, 0, stage)
             self.assertLess(progress, 100, stage)
-        archive_name = f"opsdeck-transfer-{job.task_id}.tar.gz"
-        self.assertFalse((self.source_root / "tmp" / archive_name).exists())
-        self.assertFalse((self.target_root / "tmp" / archive_name).exists())
+        self.assertEqual(list((self.source_root / "tmp").glob("opsdeck-*")) if (self.source_root / "tmp").exists() else [], [])
+        self.assertEqual(list((self.target_root / "tmp").glob("opsdeck-*")) if (self.target_root / "tmp").exists() else [], [])
         self.assertEqual(
             (self.target_root / "one.txt").read_text(encoding="utf-8"),
             "one",
@@ -297,6 +268,46 @@ class DirectBatchTransferTests(unittest.TestCase):
             "note",
         )
         self.assertEqual(self.main_connection.sftp.opens, [])
+
+    def test_same_server_copy_rejects_target_inside_source_directory(
+        self,
+    ) -> None:
+        (self.source_root / "course").mkdir()
+        (self.source_root / "course" / "note.txt").write_text(
+            "note",
+            encoding="utf-8",
+        )
+        (self.source_root / "course" / "nested").mkdir()
+        executor = RecordingDirectExecutor(
+            lambda: self.fail("recursive copy must not start")
+        )
+        service = TransferService(
+            local_root=self.root,
+            direct_executor=executor,  # type: ignore[arg-type]
+        )
+        job = service.prepare_transfer(
+            self.session.session_id,
+            self.session,
+            TransferReq(
+                type="server_copy",
+                from_info=TransferEndpoint(
+                    source="srv-main",
+                    path="/",
+                    paths=["course"],
+                ),
+                to_info=TransferEndpoint(
+                    source="srv-main",
+                    path="/course/nested",
+                ),
+            ),
+        )
+
+        service.run_transfer(self.session, job)
+
+        task = service._task_reference(self.session.session_id, job.task_id)
+        self.assertEqual(task.status, "failed")
+        self.assertIn("不能把文件夹复制到自身内部", task.items[0].error)
+        self.assertEqual(executor.calls, [])
 
 
 if __name__ == "__main__":

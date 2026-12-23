@@ -9,10 +9,9 @@ import {
 import {
   createExecBatch,
   createTerminalSocket,
-  getExecBatch,
+  streamExecBatch,
 } from "../api/client";
 import type {
-  ExecBatchTask,
   LoginResp,
   ServerItem,
 } from "../types/api";
@@ -21,6 +20,7 @@ import type {
   OperationLog,
   TerminalServerRequest,
 } from "../types/ui";
+import { errorText } from "../utils/format";
 import { NewTerminalModal } from "./NewTerminalModal";
 import {
   TerminalSurface,
@@ -61,14 +61,6 @@ interface TerminalDockProps {
 interface SocketWaiter {
   resolve: (socket: WebSocket) => void;
   reject: (error: Error) => void;
-}
-
-function errorText(error: unknown, fallback: string): string {
-  return error instanceof Error && error.message ? error.message : fallback;
-}
-
-function wait(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => window.setTimeout(resolve, milliseconds));
 }
 
 export function TerminalDock({
@@ -505,16 +497,7 @@ export function TerminalDock({
           `目标：${names.join(" / ")}`,
         );
 
-        let task: ExecBatchTask;
-        let attempts = 0;
-        do {
-          await wait(300);
-          task = await getExecBatch(created.batchId);
-          attempts += 1;
-        } while (
-          (task.status === "pending" || task.status === "running") &&
-          attempts < 2400
-        );
+        const task = await streamExecBatch(created.batchId);
 
         const successes = task.results.filter(
           (result) => result.status === "success",

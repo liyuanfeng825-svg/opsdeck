@@ -13,6 +13,7 @@ from app.schemas import LoginReq
 from app.services import direct_download_service, session_store
 from app.services.direct_downloads import (
     DirectDownloadGrant,
+    DirectDownloadProgress,
     DirectDownloadService,
 )
 from app.services.remote_commands import RemoteCommandResult
@@ -50,7 +51,11 @@ class DirectDownloadServiceTests(unittest.TestCase):
             "ok": True,
             "protocol": 1,
             "downloadsSupported": True,
+            "resumableDownloadsSupported": True,
+            "downloadProgressSupported": True,
+            "downloadCancellationSupported": True,
             "publicUrl": "https://upload.example.test",
+            "downloadStagingDirectory": "/state/downloads",
         }
 
     def test_single_file_is_registered_without_copying_it_through_backend(
@@ -140,6 +145,51 @@ class DirectDownloadServiceTests(unittest.TestCase):
                 {"one.txt", "course", "course/lesson.txt"},
             )
 
+    def test_download_progress_and_cancel_use_agent_control(self) -> None:
+        def progress(status: str, done: int) -> dict:
+            return {
+                "ok": True,
+                "downloadId": "dd-progress",
+                "filename": "one.txt",
+                "status": status,
+                "doneBytes": done,
+                "totalBytes": 10,
+                "expiresAt": 123.0,
+            }
+
+        service = DirectDownloadService()
+        with patch.object(
+            service,
+            "_control",
+            side_effect=[
+                progress("transferring", 4),
+                progress("cancelled", 6),
+            ],
+        ) as control:
+            current = service.get_status(
+                self.session,
+                "srv-main",
+                "dd-progress",
+            )
+            cancelled = service.cancel(
+                self.session,
+                "srv-main",
+                "dd-progress",
+            )
+
+        self.assertEqual(current.status, "transferring")
+        self.assertEqual(current.done_bytes, 4)
+        self.assertEqual(cancelled.status, "cancelled")
+        self.assertEqual(cancelled.done_bytes, 6)
+        self.assertEqual(
+            control.call_args_list[0].args[2]["action"],
+            "get_download",
+        )
+        self.assertEqual(
+            control.call_args_list[1].args[2]["action"],
+            "cancel_download",
+        )
+
 
 class DirectDownloadApiTests(unittest.TestCase):
     def setUp(self) -> None:
@@ -207,6 +257,54 @@ class DirectDownloadApiTests(unittest.TestCase):
 
         self.assertEqual(response.status_code, 400)
         self.assertEqual(response.json()["code"], 5001)
+
+    def test_download_status_and_cancel_routes_return_progress(self) -> None:
+        progress = DirectDownloadProgress(
+            download_id="dd-test",
+            filename="opsdeck-files.tar.gz",
+            status="transferring",
+            done_bytes=40,
+            total_bytes=100,
+            expires_at=456.0,
+        )
+        with patch.object(
+            direct_download_service,
+            "get_status",
+            return_value=progress,
+        ) as get_status:
+            response = self.client.get(
+                "/api/transfer/download/dd-test",
+                params={"source": "srv-main"},
+                headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        data = response.json()["data"]
+        self.assertEqual(data["status"], "transferring")
+        self.assertEqual(data["doneBytes"], 40)
+        self.assertEqual(data["totalBytes"], 100)
+        self.assertEqual(get_status.call_args.args[1:], ("srv-main", "dd-test"))
+
+        cancelled = DirectDownloadProgress(
+            download_id="dd-test",
+            filename="opsdeck-files.tar.gz",
+            status="cancelled",
+            done_bytes=60,
+            total_bytes=100,
+            expires_at=456.0,
+        )
+        with patch.object(
+            direct_download_service,
+            "cancel",
+            return_value=cancelled,
+        ) as cancel:
+            response = self.client.post(
+                "/api/transfer/download/dd-test/cancel",
+                json={"source": "srv-main"},
+                headers=self.headers,
+            )
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"]["status"], "cancelled")
+        self.assertEqual(cancel.call_args.args[1:], ("srv-main", "dd-test"))
 
 
 if __name__ == "__main__":

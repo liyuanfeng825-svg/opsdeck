@@ -1,21 +1,18 @@
 from __future__ import annotations
 
-import json
 import stat as stat_module
 from dataclasses import dataclass
 from secrets import token_urlsafe
 from typing import Any
 
 from app.core.errors import ApiError, ErrorCode
+from app.services.direct_agent_client import (
+    call_agent_control,
+    probe_agent_status,
+)
 from app.services.direct_rsync import DirectRsyncExecutor, build_pack_items_command
 from app.services.files import join_path, normalize_path, validate_name
 from app.services.sessions import AuthSession
-
-
-AGENT_COMMAND = (
-    'python3 "$HOME/.local/bin/opsdeck-upload-agent" control'
-)
-CONTROL_TIMEOUT_SECONDS = 20
 
 
 @dataclass(frozen=True)
@@ -26,6 +23,16 @@ class DirectDownloadGrant:
     size: int
     expires_at: float
     download_id: str
+
+
+@dataclass(frozen=True)
+class DirectDownloadProgress:
+    download_id: str
+    filename: str
+    status: str
+    done_bytes: int
+    total_bytes: int
+    expires_at: float
 
 
 class DirectDownloadService:
@@ -44,94 +51,30 @@ class DirectDownloadService:
         payload: dict[str, Any],
         *,
         probe: bool = False,
+        failed_error: str = "下载操作失败",
     ) -> dict[str, Any] | None:
-        try:
-            connection = session.get_connection(source)
-            stdin, stdout, stderr = connection.exec_command(
-                AGENT_COMMAND,
-                timeout=CONTROL_TIMEOUT_SECONDS,
-            )
-            stdin.write(json.dumps(payload, ensure_ascii=False))
-            stdin.channel.shutdown_write()
-            stdout.channel.settimeout(CONTROL_TIMEOUT_SECONDS)
-            raw = stdout.read().decode("utf-8")
-            error = stderr.read().decode("utf-8").strip()
-            status = stdout.channel.recv_exit_status()
-        except ApiError:
-            if probe:
-                return None
-            raise
-        except Exception:
-            if probe:
-                return None
-            raise ApiError(
-                ErrorCode.SERVER_NOT_CONNECTED,
-                "无法连接目标服务器直传端",
-            ) from None
-        if status != 0:
-            if probe:
-                return None
-            message = error
-            try:
-                failed = json.loads(raw)
-                if isinstance(failed, dict) and failed.get("message"):
-                    message = str(failed["message"])
-            except (TypeError, ValueError):
-                pass
-            raise ApiError(
-                ErrorCode.INTERNAL_ERROR,
-                (message or "目标服务器直传端拒绝了下载请求")[-500:],
-            )
-        try:
-            result = json.loads(raw)
-        except (TypeError, ValueError):
-            if probe:
-                return None
-            raise ApiError(
-                ErrorCode.INTERNAL_ERROR,
-                "目标服务器直传端返回了无效响应",
-            ) from None
-        if not isinstance(result, dict) or not result.get("ok"):
-            if probe:
-                return None
-            raise ApiError(
-                ErrorCode.INTERNAL_ERROR,
-                str(result.get("message", "下载准备失败"))
-                if isinstance(result, dict)
-                else "下载准备失败",
-            )
-        return result
+        return call_agent_control(
+            session,
+            source,
+            payload,
+            probe=probe,
+            connect_error="无法连接目标服务器直传端",
+            rejected_error="目标服务器直传端拒绝了下载请求",
+            invalid_response_error="目标服务器直传端返回了无效响应",
+            failed_error=failed_error,
+        )
 
     def status(
         self,
         session: AuthSession,
         source: str,
     ) -> dict[str, Any] | None:
-        result = self._control(
+        return probe_agent_status(
+            self._control,
             session,
             source,
-            {"version": 1, "action": "status"},
-            probe=True,
+            require_downloads=True,
         )
-        if (
-            result is None
-            or result.get("protocol") != 1
-            or result.get("downloadsSupported") is not True
-        ):
-            return None
-        public_url = result.get("publicUrl")
-        secure_url = (
-            isinstance(public_url, str)
-            and public_url.startswith("https://")
-        )
-        explicit_insecure_url = (
-            isinstance(public_url, str)
-            and public_url.startswith("http://")
-            and result.get("insecureHttp") is True
-        )
-        if not secure_url and not explicit_insecure_url:
-            return None
-        return result
 
     def create(
         self,
@@ -189,7 +132,21 @@ class DirectDownloadService:
                 size = int(infos[0].st_size)
             else:
                 archive_name = f"opsdeck-download-{token_urlsafe(14)}.tar.gz"
-                archive_path = f"/tmp/{archive_name}"
+                staging_directory = str(
+                    status.get("downloadStagingDirectory") or ""
+                ).rstrip("/")
+                if (
+                    not staging_directory
+                    or not staging_directory.startswith("/")
+                ):
+                    raise ApiError(
+                        ErrorCode.INTERNAL_ERROR,
+                        "直传端未提供有效的下载暂存目录",
+                    )
+                archive_path = join_path(
+                    staging_directory,
+                    archive_name,
+                )
                 result = self._executor.run(
                     session,
                     source,
@@ -246,6 +203,7 @@ class DirectDownloadService:
                     "filename": filename,
                     "deleteAfter": delete_after,
                 },
+                failed_error="下载准备失败",
             )
             assert result is not None
             return DirectDownloadGrant(
@@ -272,6 +230,86 @@ class DirectDownloadService:
                 ErrorCode.INTERNAL_ERROR,
                 "目标服务器直传端没有返回有效的下载授权",
             ) from None
+
+    def get_status(
+        self,
+        session: AuthSession,
+        source: str,
+        download_id: str,
+    ) -> DirectDownloadProgress:
+        result = self._control(
+            session,
+            source,
+            {
+                "version": 1,
+                "action": "get_download",
+                "downloadId": download_id,
+            },
+            failed_error="读取下载状态失败",
+        )
+        assert result is not None
+        return self._progress_from(result, download_id)
+
+    def cancel(
+        self,
+        session: AuthSession,
+        source: str,
+        download_id: str,
+    ) -> DirectDownloadProgress:
+        result = self._control(
+            session,
+            source,
+            {
+                "version": 1,
+                "action": "cancel_download",
+                "downloadId": download_id,
+            },
+            failed_error="停止下载失败",
+        )
+        assert result is not None
+        return self._progress_from(result, download_id)
+
+    @staticmethod
+    def _progress_from(
+        result: dict[str, Any],
+        expected_id: str,
+    ) -> DirectDownloadProgress:
+        status = str(result.get("status", ""))
+        if status not in {
+            "ready",
+            "transferring",
+            "success",
+            "cancelled",
+            "expired",
+        }:
+            raise ApiError(
+                ErrorCode.INTERNAL_ERROR,
+                "目标服务器直传端返回了无效的下载状态",
+            )
+        download_id = str(result.get("downloadId", ""))
+        if not download_id or download_id != expected_id:
+            raise ApiError(
+                ErrorCode.INTERNAL_ERROR,
+                "目标服务器直传端返回了不匹配的下载任务",
+            )
+        try:
+            done_bytes = max(0, int(result["doneBytes"]))
+            total_bytes = max(0, int(result["totalBytes"]))
+            expires_at = float(result["expiresAt"])
+            filename = str(result["filename"])
+        except (KeyError, TypeError, ValueError):
+            raise ApiError(
+                ErrorCode.INTERNAL_ERROR,
+                "目标服务器直传端返回了无效的下载状态",
+            ) from None
+        return DirectDownloadProgress(
+            download_id=download_id,
+            filename=filename,
+            status=status,
+            done_bytes=min(done_bytes, total_bytes),
+            total_bytes=total_bytes,
+            expires_at=expires_at,
+        )
 
     @staticmethod
     def _cleanup_archive(sftp: Any, path: str | None) -> None:

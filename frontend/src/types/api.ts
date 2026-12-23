@@ -314,6 +314,22 @@ export interface DirectDownloadGrant {
   downloadId: string;
 }
 
+export type DirectDownloadStateName =
+  | "ready"
+  | "transferring"
+  | "success"
+  | "cancelled"
+  | "expired";
+
+export interface DirectDownloadStatus {
+  downloadId: string;
+  filename: string;
+  status: DirectDownloadStateName;
+  doneBytes: number;
+  totalBytes: number;
+  expiresAt: number;
+}
+
 export interface DirectUploadTicket {
   value: string;
   fileIndex: number;

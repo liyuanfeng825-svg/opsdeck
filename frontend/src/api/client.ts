@@ -6,11 +6,9 @@ import type {
   CopyReq,
   CopyResp,
   CompressReq,
-  CompressResp,
   DeleteReq,
   DeleteResp,
   ExtractReq,
-  ExtractResp,
   ExecBatchReq,
   ExecBatchTask,
   ExecCreateResp,
@@ -27,6 +25,7 @@ import type {
   TestServerResp,
   TransferCreateResp,
   DirectDownloadGrant,
+  DirectDownloadStatus,
   DirectUploadControlResp,
   DirectUploadGrant,
   DirectUploadSegment,
@@ -172,20 +171,6 @@ export function renameFile(req: RenameReq): Promise<RenameResp> {
   });
 }
 
-export function compressFiles(req: CompressReq): Promise<CompressResp> {
-  return request<CompressResp>("/api/fs/compress", {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
-}
-
-export function extractFile(req: ExtractReq): Promise<ExtractResp> {
-  return request<ExtractResp>("/api/fs/extract", {
-    method: "POST",
-    body: JSON.stringify(req),
-  });
-}
-
 export function startCompressTask(req: CompressReq): Promise<ArchiveTask> {
   return request<ArchiveTask>("/api/fs/compress/tasks", {
     method: "POST",
@@ -263,7 +248,7 @@ export function createTransfer(req: TransferReq): Promise<TransferCreateResp> {
   });
 }
 
-export function initChunkedUpload(
+export function initDirectUpload(
   files: File[],
   targetSource: string,
   targetPath: string,
@@ -281,113 +266,6 @@ export function initChunkedUpload(
       })),
     }),
   });
-}
-
-function uploadChunk(
-  uploadId: string,
-  fileIndex: number,
-  offset: number,
-  chunk: Blob,
-  onProgress?: (loadedBytes: number) => void,
-  signal?: AbortSignal,
-): Promise<TransferTask> {
-  const query = new URLSearchParams({
-    file_index: String(fileIndex),
-    offset: String(offset),
-  });
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(new ApiClientError(4001, "上传已取消"));
-      return;
-    }
-    const xhr = new XMLHttpRequest();
-    const onAbort = () => xhr.abort();
-    const cleanup = () => signal?.removeEventListener("abort", onAbort);
-    signal?.addEventListener("abort", onAbort, { once: true });
-    xhr.open(
-      "POST",
-      `${API_BASE}/api/transfer/upload/${encodeURIComponent(uploadId)}/chunk?${query.toString()}`,
-    );
-    xhr.setRequestHeader("Content-Type", "application/octet-stream");
-    if (sessionId) {
-      xhr.setRequestHeader("Authorization", `Bearer ${sessionId}`);
-    }
-    xhr.upload.onprogress = (event) => {
-      if (onProgress) {
-        onProgress(
-          event.lengthComputable
-            ? Math.min(chunk.size, event.loaded)
-            : Math.min(chunk.size, event.loaded || 0),
-        );
-      }
-    };
-    xhr.upload.onload = () => {
-      onProgress?.(chunk.size);
-    };
-    xhr.onload = () => {
-      cleanup();
-      let payload: ApiResponse<TransferTask> | ErrorPayload;
-      try {
-        payload = JSON.parse(xhr.responseText) as
-          | ApiResponse<TransferTask>
-          | ErrorPayload;
-      } catch {
-        reject(
-          new ApiClientError(0, `请求失败（HTTP ${xhr.status}）`),
-        );
-        return;
-      }
-      const code = typeof payload.code === "number" ? payload.code : 0;
-      if (xhr.status < 200 || xhr.status >= 300 || code !== 0) {
-        reject(
-          new ApiClientError(
-            code,
-            ERROR_MESSAGES[code] ||
-              (typeof payload.message === "string"
-                ? payload.message
-                : "") ||
-              `上传失败（HTTP ${xhr.status}）`,
-          ),
-        );
-        return;
-      }
-      resolve(
-        (payload as ApiResponse<TransferTask>).data as TransferTask,
-      );
-    };
-    xhr.onerror = () => {
-      cleanup();
-      reject(new ApiClientError(0, "无法连接后端服务，请确认服务已启动"));
-    };
-    xhr.onabort = () => {
-      cleanup();
-      reject(
-        new ApiClientError(
-          signal?.aborted ? 4001 : 0,
-          signal?.aborted ? "上传已取消" : "上传分块发送已中断",
-        ),
-      );
-    };
-    xhr.send(chunk);
-  });
-}
-
-export function cancelUpload(uploadId: string): Promise<TransferTask> {
-  return request<TransferTask>(
-    `/api/transfer/upload/${encodeURIComponent(uploadId)}/cancel`,
-    { method: "POST" },
-  );
-}
-
-const UPLOAD_CHUNK_BYTES = 4 * 1024 * 1024;
-const UPLOAD_MAX_RETRIES = 5;
-const UPLOAD_RETRY_DELAYS = [500, 1000, 2000, 3000, 5000];
-
-function isRetryableUploadError(error: unknown): boolean {
-  return (
-    error instanceof ApiClientError &&
-    [0, 2003, 5001, 5002].includes(error.code)
-  );
 }
 
 function wait(milliseconds: number, signal?: AbortSignal): Promise<void> {
@@ -465,67 +343,6 @@ export interface ChunkUploadHooks {
   onTask?: (task: TransferTask) => void;
   signal?: AbortSignal;
   pause?: UploadPauseController;
-}
-
-export async function uploadChunkedFiles(
-  uploadId: string,
-  files: File[],
-  hooks: ChunkUploadHooks = {},
-): Promise<TransferTask> {
-  const totalBytes = files.reduce((total, file) => total + file.size, 0);
-  let confirmedBytes = 0;
-  let latestTask: TransferTask | null = null;
-
-  for (let fileIndex = 0; fileIndex < files.length; fileIndex += 1) {
-    if (hooks.signal?.aborted) {
-      throw new ApiClientError(4001, "上传已取消");
-    }
-    await hooks.pause?.waitIfPaused(hooks.signal);
-    const file = files[fileIndex];
-    if (file.size === 0) {
-      latestTask = await uploadChunkWithRetry(
-        uploadId,
-        fileIndex,
-        0,
-        file.slice(0, 0),
-        confirmedBytes,
-        totalBytes,
-        hooks,
-      );
-      confirmedBytes = latestTask.doneBytes;
-      continue;
-    }
-
-    for (
-      let offset = 0;
-      offset < file.size;
-      offset += UPLOAD_CHUNK_BYTES
-    ) {
-      if (hooks.signal?.aborted) {
-        throw new ApiClientError(4001, "上传已取消");
-      }
-      await hooks.pause?.waitIfPaused(hooks.signal);
-      const chunk = file.slice(
-        offset,
-        Math.min(file.size, offset + UPLOAD_CHUNK_BYTES),
-      );
-      latestTask = await uploadChunkWithRetry(
-        uploadId,
-        fileIndex,
-        offset,
-        chunk,
-        confirmedBytes,
-        totalBytes,
-        hooks,
-      );
-      confirmedBytes = latestTask.doneBytes;
-    }
-  }
-
-  if (!latestTask) {
-    throw new ApiClientError(5001, "上传任务没有生成结果");
-  }
-  return latestTask;
 }
 
 function directControl(
@@ -960,52 +777,10 @@ export async function uploadDirectFiles(
   }
 }
 
-async function uploadChunkWithRetry(
-  uploadId: string,
-  fileIndex: number,
-  offset: number,
-  chunk: Blob,
-  confirmedBytes: number,
-  totalBytes: number,
-  hooks: ChunkUploadHooks,
-): Promise<TransferTask> {
-  let retries = 0;
-  while (true) {
-    if (hooks.signal?.aborted) {
-      throw new ApiClientError(4001, "上传已取消");
-    }
-    try {
-      const task = await uploadChunk(
-        uploadId,
-        fileIndex,
-        offset,
-        chunk,
-        (loadedBytes) => {
-          hooks.onProgress?.(
-            Math.min(totalBytes, confirmedBytes + loadedBytes),
-            totalBytes,
-          );
-        },
-        hooks.signal,
-      );
-      hooks.onTask?.(task);
-      return task;
-    } catch (error) {
-      if (!isRetryableUploadError(error) || retries >= UPLOAD_MAX_RETRIES) {
-        throw error;
-      }
-      retries += 1;
-      hooks.onRetry?.(retries, UPLOAD_MAX_RETRIES, error);
-      await wait(UPLOAD_RETRY_DELAYS[retries - 1], hooks.signal);
-      await hooks.pause?.waitIfPaused(hooks.signal);
-      hooks.onProgress?.(confirmedBytes, totalBytes);
-    }
-  }
-}
-
-export interface DownloadedFile {
-  blob: Blob;
+export interface BrowserDownloadHandoff {
   filename: string;
+  size: number;
+  downloadId: string;
 }
 
 export async function downloadFiles(req: {
@@ -1013,71 +788,67 @@ export async function downloadFiles(req: {
   path: string;
   names: string[];
   onProgress?: (doneBytes: number, totalBytes: number) => void;
-}): Promise<DownloadedFile> {
+}): Promise<BrowserDownloadHandoff> {
+  const { onProgress, ...payload } = req;
   const grant = await request<DirectDownloadGrant>(
     "/api/transfer/download/init",
     {
       method: "POST",
-      body: JSON.stringify(req),
+      body: JSON.stringify(payload),
     },
   );
-  let response: Response;
-  try {
-    response = await fetch(`${grant.agentUrl}/v1/download`, {
-      method: "GET",
-      headers: {
-        Authorization: `OpsDeck-Download ${grant.ticket}`,
-      },
-    });
-  } catch {
-    throw new ApiClientError(
-      0,
-      "浏览器无法直连服务器下载端，请检查 HTTPS 证书和网络可达性",
-    );
-  }
+  onProgress?.(0, grant.size);
 
-  if (!response.ok) {
-    let payload: ErrorPayload | null = null;
-    try {
-      payload = (await response.json()) as ErrorPayload;
-    } catch {
-      // Binary responses cannot be parsed as the standard error envelope.
-    }
-    const code = typeof payload?.code === "number" ? payload.code : 0;
-    const message =
-      ERROR_MESSAGES[code] ||
-      (typeof payload?.message === "string" ? payload.message : "") ||
-      `直传下载失败（HTTP ${response.status}）`;
-    throw new ApiClientError(code, message);
+  // A top-level form submission lets the browser stream the response
+  // directly to its download manager. The one-time ticket stays in the
+  // request body; the Agent exchanges it for a resumable HttpOnly cookie.
+  const form = document.createElement("form");
+  form.method = "POST";
+  form.action = `${grant.agentUrl}/v1/download/session`;
+  form.acceptCharset = "UTF-8";
+  form.style.display = "none";
+  for (const [name, value] of [
+    ["ticket", grant.ticket],
+    ["downloadId", grant.downloadId],
+  ] as const) {
+    const input = document.createElement("input");
+    input.type = "hidden";
+    input.name = name;
+    input.value = value;
+    form.append(input);
   }
-  const headerBytes = Number(response.headers.get("Content-Length"));
-  const totalBytes =
-    Number.isFinite(headerBytes) && headerBytes > 0 ? headerBytes : grant.size;
-  if (!response.body) {
-    const blob = await response.blob();
-    req.onProgress?.(blob.size, totalBytes || blob.size);
-    return { blob, filename: grant.filename };
-  }
+  document.body.append(form);
+  form.submit();
+  window.setTimeout(() => form.remove(), 5_000);
 
-  const reader = response.body.getReader();
-  const chunks: BlobPart[] = [];
-  let doneBytes = 0;
-  req.onProgress?.(0, totalBytes);
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) {
-      break;
-    }
-    chunks.push(value as BlobPart);
-    doneBytes += value.byteLength;
-    req.onProgress?.(doneBytes, totalBytes);
-  }
   return {
-    blob: new Blob(chunks, {
-      type: response.headers.get("Content-Type") || "application/octet-stream",
-    }),
     filename: grant.filename,
+    size: grant.size,
+    downloadId: grant.downloadId,
   };
+}
+
+export async function getDirectDownloadStatus(
+  source: string,
+  downloadId: string,
+): Promise<DirectDownloadStatus> {
+  const query = new URLSearchParams({ source });
+  return request<DirectDownloadStatus>(
+    `/api/transfer/download/${encodeURIComponent(downloadId)}?${query}`,
+  );
+}
+
+export async function cancelDirectDownload(
+  source: string,
+  downloadId: string,
+): Promise<DirectDownloadStatus> {
+  return request<DirectDownloadStatus>(
+    `/api/transfer/download/${encodeURIComponent(downloadId)}/cancel`,
+    {
+      method: "POST",
+      body: JSON.stringify({ source }),
+    },
+  );
 }
 
 export function getTransfer(taskId: string): Promise<TransferTask> {
@@ -1111,6 +882,88 @@ export function cancelExecBatch(batchId: string): Promise<ExecBatchTask> {
     `/api/exec/batch/${encodeURIComponent(batchId)}/cancel`,
     { method: "POST" },
   );
+}
+
+export async function streamExecBatch(
+  batchId: string,
+  onUpdate?: (task: ExecBatchTask) => void,
+  signal?: AbortSignal,
+): Promise<ExecBatchTask> {
+  const headers = new Headers();
+  if (sessionId) {
+    headers.set("Authorization", `Bearer ${sessionId}`);
+  }
+  const response = await fetch(
+    `${API_BASE}/api/exec/batch/${encodeURIComponent(batchId)}/stream`,
+    { headers, signal },
+  );
+  if (!response.ok) {
+    let payload: ErrorPayload | null = null;
+    try {
+      payload = (await response.json()) as ErrorPayload;
+    } catch {
+      // Non-JSON error response falls through to status message.
+    }
+    const code = typeof payload?.code === "number" ? payload.code : 0;
+    const message =
+      (typeof payload?.message === "string" ? payload.message : "") ||
+      ERROR_MESSAGES[code] ||
+      `请求失败（HTTP ${response.status}）`;
+    throw new ApiClientError(code, message);
+  }
+  if (!response.body) {
+    let latest = await getExecBatch(batchId);
+    onUpdate?.(latest);
+    while (latest.status === "pending" || latest.status === "running") {
+      await wait(300, signal);
+      latest = await getExecBatch(batchId);
+      onUpdate?.(latest);
+    }
+    return latest;
+  }
+
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  let latestTask: ExecBatchTask | null = null;
+
+  const consumeBlock = (block: string) => {
+    const dataLines = block
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("data:"))
+      .map((line) => line.slice(5).trimStart());
+    if (!dataLines.length) {
+      return;
+    }
+    const parsed = JSON.parse(dataLines.join("\n")) as ExecBatchTask;
+    latestTask = parsed;
+    onUpdate?.(parsed);
+  };
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    buffer += decoder.decode(value, { stream: true });
+    const blocks = buffer.split(/\r?\n\r?\n/);
+    buffer = blocks.pop() ?? "";
+    for (const block of blocks) {
+      consumeBlock(block);
+    }
+    if (
+      latestTask &&
+      (latestTask as ExecBatchTask).status !== "pending" &&
+      (latestTask as ExecBatchTask).status !== "running"
+    ) {
+      await reader.cancel().catch(() => undefined);
+      return latestTask;
+    }
+  }
+  if (buffer.trim()) {
+    consumeBlock(buffer);
+  }
+  return latestTask ?? getExecBatch(batchId);
 }
 
 export function createTerminalSocket(params: {

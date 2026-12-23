@@ -5,11 +5,9 @@ from threading import Event
 from app.core.errors import ApiError, ErrorCode
 from app.services.direct_rsync import (
     DirectRsyncExecutor,
-    build_direct_copy_command,
-    build_extract_directory_command,
     build_local_stage_copy_command,
-    build_pack_directory_command,
     build_pack_items_command,
+    build_stage_copy_command,
 )
 
 
@@ -82,99 +80,41 @@ class FakeSession:
 
 
 class DirectRsyncCommandTests(unittest.TestCase):
-    def test_builds_a_direct_copy_command(self) -> None:
-        command = build_direct_copy_command(
-            "/srv/source/report.txt",
-            "/srv/target/report.txt",
-            "10.0.0.20",
-            2222,
-            "receiver",
+    def test_stage_copy_preserves_paths_and_target_ssh_options(self) -> None:
+        command = build_stage_copy_command(
+            ["/srv/source/- report 'final'; copy.txt"],
+            "/srv/target/a folder & $HOME/.stage",
+            target_host="10.0.0.20",
+            target_port=2222,
+            target_user="receiver",
         )
 
         arguments = shlex.split(command)
-        self.assertEqual(arguments[0], "rsync")
-        self.assertIn("--archive", arguments)
-        self.assertIn("--ignore-existing", arguments)
-        self.assertIn("--protect-args", arguments)
-        self.assertIn("--info=progress2", arguments)
-        self.assertIn("receiver@10.0.0.20:/srv/target/report.txt", arguments)
-        self.assertIn("BatchMode=yes", command)
-        self.assertIn("StrictHostKeyChecking=yes", command)
-        self.assertIn("IdentitiesOnly=yes", command)
-        self.assertIn(".ssh/opsdeck_direct_ed25519", command)
-        self.assertIn("-p 2222", command)
-
-    def test_preserves_spaces_quotes_and_shell_characters_in_paths(self) -> None:
-        source_path = "/srv/source/- report 'final'; copy.txt"
-        target_path = "/srv/target/a folder & $HOME/report.txt"
-
-        command = build_direct_copy_command(
-            source_path,
-            target_path,
-            "10.0.0.20",
-            22,
-            "receiver",
+        self.assertEqual(
+            arguments[-2],
+            "/srv/source/- report 'final'; copy.txt",
         )
-
-        arguments = shlex.split(command)
-        self.assertEqual(arguments[-2], source_path)
         self.assertEqual(
             arguments[-1],
-            f"receiver@10.0.0.20:{target_path}",
+            "receiver@10.0.0.20:/srv/target/a folder & $HOME/.stage/",
         )
+        self.assertIn("--partial", arguments)
+        self.assertIn("--append-verify", arguments)
+        self.assertIn("BatchMode=yes", command)
+        self.assertIn("StrictHostKeyChecking=yes", command)
+        self.assertIn("-p 2222", command)
 
-    def test_rejects_relative_paths(self) -> None:
+    def test_stage_copy_rejects_unsafe_paths(self) -> None:
         with self.assertRaises(ValueError):
-            build_direct_copy_command(
-                "report.txt",
-                "/srv/target/report.txt",
-                "10.0.0.20",
-                22,
-                "receiver",
+            build_stage_copy_command(
+                ["relative.txt"],
+                "/srv/target/.stage",
             )
-
-    def test_rejects_null_characters(self) -> None:
         with self.assertRaises(ValueError):
-            build_direct_copy_command(
-                "/srv/source/\x00report.txt",
-                "/srv/target/report.txt",
-                "10.0.0.20",
-                22,
-                "receiver",
+            build_stage_copy_command(
+                ["/srv/source/report.txt"],
+                "/srv/target/report.txt\x00",
             )
-
-    def test_builds_directory_pack_command(self) -> None:
-        command = build_pack_directory_command(
-            "/home/dataset",
-            "course",
-            "/tmp/opsdeck-transfer-task-1.tar.gz",
-        )
-
-        arguments = shlex.split(command)
-        self.assertEqual(arguments[0], "tar")
-        self.assertIn("--use-compress-program=gzip -1", arguments)
-        self.assertIn("-C", arguments)
-        self.assertIn("/tmp/opsdeck-transfer-task-1.tar.gz", arguments)
-        self.assertEqual(arguments[-2:], ["--", "course"])
-
-    def test_builds_directory_extract_command(self) -> None:
-        command = build_extract_directory_command(
-            "/tmp/opsdeck-transfer-task-1.tar.gz",
-            "/home/dataset/.opsdeck-transfer-task-1",
-        )
-
-        arguments = shlex.split(command)
-        self.assertEqual(arguments[0], "tar")
-        self.assertIn("--extract", arguments)
-        self.assertIn("--gzip", arguments)
-        self.assertEqual(
-            arguments[arguments.index("--file") + 1],
-            "/tmp/opsdeck-transfer-task-1.tar.gz",
-        )
-        self.assertEqual(
-            arguments[arguments.index("--directory") + 1],
-            "/home/dataset/.opsdeck-transfer-task-1",
-        )
 
     def test_packs_multiple_items_into_one_archive(self) -> None:
         command = build_pack_items_command(
@@ -204,24 +144,6 @@ class DirectRsyncCommandTests(unittest.TestCase):
             any(
                 argument.startswith("--checkpoint-action=")
                 and "OPSDECK_PACK" in argument
-                and "/proc/$PPID/io" in argument
-                for argument in arguments
-            )
-        )
-
-    def test_builds_progress_aware_extract_command(self) -> None:
-        command = build_extract_directory_command(
-            "/tmp/opsdeck-transfer-task-2.tar.gz",
-            "/srv/target/.opsdeck-transfer-task-2",
-            progress=True,
-        )
-
-        arguments = shlex.split(command)
-        self.assertIn("--checkpoint=1024", arguments)
-        self.assertTrue(
-            any(
-                argument.startswith("--checkpoint-action=")
-                and "OPSDECK_UNPACK" in argument
                 and "/proc/$PPID/io" in argument
                 for argument in arguments
             )
@@ -342,35 +264,30 @@ class DirectRsyncCommandTests(unittest.TestCase):
         self.assertEqual(result.exit_code, 0)
         self.assertEqual(progress, [32768, 4194304])
 
-    def test_parses_pack_and_unpack_progress_split_across_chunks(self) -> None:
-        cases = (
-            ("pack", "OPSDECK_PACK"),
-            ("unpack", "OPSDECK_UNPACK"),
+    def test_parses_pack_progress_split_across_chunks(self) -> None:
+        marker = "OPSDECK_PACK"
+        split_at = len(marker) - 2
+        channel = BufferedChannel(
+            [
+                marker[:split_at].encode(),
+                (
+                    f"{marker[split_at:]} 1048576\n"
+                    f"{marker} 2097152\r\n"
+                ).encode(),
+            ],
+            exit_code=0,
         )
-        for progress_kind, marker in cases:
-            with self.subTest(progress_kind=progress_kind):
-                split_at = len(marker) - 2
-                channel = BufferedChannel(
-                    [
-                        marker[:split_at].encode(),
-                        (
-                            f"{marker[split_at:]} 1048576\n"
-                            f"{marker} 2097152\r\n"
-                        ).encode(),
-                    ],
-                    exit_code=0,
-                )
-                connection = FakeConnection(channel=channel)
-                progress: list[int] = []
+        connection = FakeConnection(channel=channel)
+        progress: list[int] = []
 
-                result = DirectRsyncExecutor().run(
-                    FakeSession(connection),
-                    "source",
-                    "tar --checkpoint=1024 --checkpoint-action=exec=...",
-                    cancel_event=Event(),
-                    on_progress=progress.append,
-                    progress_kind=progress_kind,
-                )
+        result = DirectRsyncExecutor().run(
+            FakeSession(connection),
+            "source",
+            "tar --checkpoint=1024 --checkpoint-action=exec=...",
+            cancel_event=Event(),
+            on_progress=progress.append,
+            progress_kind="pack",
+        )
 
-                self.assertEqual(result.exit_code, 0)
-                self.assertEqual(progress, [1048576, 2097152])
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(progress, [1048576, 2097152])

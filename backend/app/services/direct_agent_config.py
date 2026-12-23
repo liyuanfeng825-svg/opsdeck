@@ -486,9 +486,21 @@ class DirectAgentProvisioner:
         if (
             status.get("batchUploadsSupported") is not True
             or status.get("downloadsSupported") is not True
+            or status.get("resumableDownloadsSupported") is not True
+            or status.get("downloadProgressSupported") is not True
+            or status.get("downloadCancellationSupported") is not True
         ):
             raise DirectAgentConfigError(
-                "目标服务器直传端版本过旧，缺少合批上传或直传下载能力"
+                "目标服务器直传端版本过旧，"
+                "缺少合批上传、可续传下载或进度控制能力"
+            )
+        staging_directory = status.get("downloadStagingDirectory")
+        if (
+            not isinstance(staging_directory, str)
+            or not staging_directory.startswith("/")
+        ):
+            raise DirectAgentConfigError(
+                "目标服务器直传端未提供有效的下载暂存目录"
             )
         configured = _canonical_public_url(status.get("publicUrl"))
         if configured != public_url:

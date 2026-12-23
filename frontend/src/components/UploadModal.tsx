@@ -1,5 +1,7 @@
 import { useState } from "react";
 import type { ServerItem } from "../types/api";
+import { formatBytes } from "../utils/format";
+import { validateAbsolutePath } from "../utils/pathValidation";
 import { formatServerLabel } from "../utils/serverLabel";
 import { Modal } from "./Modal";
 
@@ -12,17 +14,8 @@ interface UploadModalProps {
     targetSource: string,
     targetPath: string,
     files: File[],
+    onStarted?: () => void,
   ) => Promise<void>;
-}
-
-function formatBytes(size: number): string {
-  if (size < 1024) {
-    return `${size} B`;
-  }
-  if (size < 1024 * 1024) {
-    return `${(size / 1024).toFixed(1)} KB`;
-  }
-  return `${(size / 1024 / 1024).toFixed(1)} MB`;
 }
 
 function relativePath(file: File): string {
@@ -54,8 +47,9 @@ export function UploadModal({
       setError("没有可用的目标服务器");
       return;
     }
-    if (!path.startsWith("/")) {
-      setError("目标路径必须是以 / 开头的绝对路径");
+    const pathError = validateAbsolutePath(path, "目标路径");
+    if (pathError) {
+      setError(pathError);
       return;
     }
     if (!files.length) {
@@ -65,8 +59,12 @@ export function UploadModal({
 
     setError("");
     try {
-      const pendingUpload = onConfirm(targetSource, path, files);
-      onClose();
+      const pendingUpload = onConfirm(
+        targetSource,
+        path,
+        files,
+        onClose,
+      );
       // 上传失败已在工作区写入进度状态、日志和全局提示。
       void pendingUpload.catch(() => undefined);
     } catch (reason) {
@@ -97,7 +95,9 @@ export function UploadModal({
       }
     >
       <div className="row">
-        <label htmlFor="upload-files">选择文件</label>
+        <label htmlFor="upload-files">
+          选择文件（可按住 Ctrl/⌘ 多选）
+        </label>
         <input
           id="upload-files"
           type="file"
@@ -149,7 +149,7 @@ export function UploadModal({
         </div>
       </div>
       <div className="tip">
-        上传开始后可以关闭此窗口，进度会持续显示在文件树下边框。
+        确认后自动关闭；上传进度、速度、耗时和停止按钮显示在文件树下方。
       </div>
       <div className="row">
         <label htmlFor="upload-target-server">目标服务器</label>

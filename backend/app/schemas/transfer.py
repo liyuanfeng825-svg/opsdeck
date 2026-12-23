@@ -148,3 +148,23 @@ class DirectDownloadGrant(ApiModel):
     size: int
     expires_at: float
     download_id: str
+
+
+DirectDownloadStateName = Literal[
+    "ready", "transferring", "success", "cancelled", "expired"
+]
+
+
+class DirectDownloadActionReq(ApiModel):
+    source: str
+
+
+class DirectDownloadStatus(ApiModel):
+    """目标端原生下载的发送进度与终态。"""
+
+    download_id: str
+    filename: str
+    status: DirectDownloadStateName
+    done_bytes: int = Field(ge=0)
+    total_bytes: int = Field(ge=0)
+    expires_at: float

@@ -14,6 +14,7 @@ from app.services import (
     auto_connect_service,
     connect_ssh,
     session_store,
+    transfer_service,
 )
 
 router = APIRouter(prefix="/api", tags=["认证"])
@@ -28,6 +29,7 @@ def login(req: LoginReq, request: Request) -> ApiResponse[LoginResp]:
         page_origin=request_origin(request),
     )
     auto_connect_service.start(session)
+    transfer_service.recover_for_session(session)
     data = LoginResp(session_id=session.session_id, server=session.server)
     return ApiResponse[LoginResp](data=data)
 

@@ -2,7 +2,7 @@ from .files import FileService, file_service
 from .archive_tasks import ArchiveTaskService, archive_task_service
 from .sessions import AuthSession, AuthSessionStore, ServerRecord, session_store
 from .ssh import SSHCredentials, connect_ssh, connect_ssh_credentials
-from .transfers import DownloadArtifact, TransferService, transfer_service
+from .transfers import TransferService, transfer_service
 from .direct_uploads import (
     DirectUploadGrant,
     DirectUploadService,
@@ -48,7 +48,6 @@ __all__ = [
     "session_store",
     "connect_ssh",
     "connect_ssh_credentials",
-    "DownloadArtifact",
     "TransferService",
     "transfer_service",
     "DirectUploadGrant",

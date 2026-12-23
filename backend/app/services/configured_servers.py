@@ -262,6 +262,59 @@ class ConfiguredServerStore:
         )
 
 
+def ensure_direct_connectivity(
+    session: AuthSession,
+    server_ids: list[str] | None = None,
+    *,
+    mesh: DirectMeshService | None = None,
+    agent: DirectAgentProvisioner | None = None,
+) -> None:
+    """Idempotently repair inter-server rsync mesh and per-server upload agents."""
+    if session.is_closed:
+        return
+    if server_ids is None:
+        selected = [
+            record.server.id
+            for record in session.records_snapshot()
+            if record.is_connected()
+        ]
+    else:
+        selected = [
+            server_id
+            for server_id in dict.fromkeys(server_ids)
+            if session.get_record(server_id).is_connected()
+        ]
+    if not selected:
+        return
+    mesh_service = mesh or direct_mesh_service
+    agent_provisioner = agent or direct_agent_provisioner
+    with session.mesh_lock:
+        mesh_error: str | None = None
+        try:
+            mesh_service.ensure_session(session)
+        except Exception as exc:
+            mesh_error = str(exc) or "服务器互传关系仍未恢复"
+        for server_id in selected:
+            agent_error: str | None = None
+            try:
+                agent_provisioner.ensure_server(
+                    session,
+                    server_id,
+                    page_origin=session.page_origin,
+                )
+            except Exception as exc:
+                agent_error = str(exc) or "浏览器直传端配置仍未恢复"
+            errors = [
+                message
+                for message in (mesh_error, agent_error)
+                if message
+            ]
+            session.note_error(
+                server_id,
+                "；".join(errors) if errors else None,
+            )
+
+
 class AutoConnectService:
     def __init__(
         self,
@@ -382,44 +435,12 @@ class AutoConnectService:
         session: AuthSession,
         server_ids: list[str],
     ) -> None:
-        if session.is_closed:
-            return
-        selected = [
-            server_id
-            for server_id in dict.fromkeys(server_ids)
-            if session.get_record(server_id).is_connected()
-        ]
-        if not selected:
-            return
-        with session.mesh_lock:
-            mesh_error: str | None = None
-            try:
-                self._mesh.ensure_session(session)
-            except Exception as exc:
-                mesh_error = (
-                    str(exc) or "服务器互传关系仍未恢复"
-                )
-            for server_id in selected:
-                agent_error: str | None = None
-                try:
-                    self._agent.ensure_server(
-                        session,
-                        server_id,
-                        page_origin=session.page_origin,
-                    )
-                except Exception as exc:
-                    agent_error = (
-                        str(exc) or "浏览器直传端配置仍未恢复"
-                    )
-                errors = [
-                    message
-                    for message in (mesh_error, agent_error)
-                    if message
-                ]
-                session.note_error(
-                    server_id,
-                    "；".join(errors) if errors else None,
-                )
+        ensure_direct_connectivity(
+            session,
+            server_ids,
+            mesh=self._mesh,
+            agent=self._agent,
+        )
 
     def _repair_direct(
         self,

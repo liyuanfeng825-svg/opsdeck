@@ -1,6 +1,7 @@
 import { useState, type ChangeEvent } from "react";
 import type { ServerItem } from "../types/api";
 import type { BatchRequest, BatchScript } from "../types/ui";
+import { formatBytes } from "../utils/format";
 import { formatServerLabel } from "../utils/serverLabel";
 import { Modal } from "./Modal";
 
@@ -17,13 +18,6 @@ function scriptId(file: File): string {
   return `${file.name}-${file.size}-${file.lastModified}-${Math.random()
     .toString(36)
     .slice(2, 8)}`;
-}
-
-function formatBytes(size: number): string {
-  if (size < 1024) {
-    return `${size} B`;
-  }
-  return `${(size / 1024).toFixed(1)} KB`;
 }
 
 export function ScriptModal({

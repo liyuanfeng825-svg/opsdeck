@@ -1,4 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  validateAbsolutePath,
+  validateEntryName,
+} from "../utils/pathValidation";
 import { Modal } from "./Modal";
 
 interface ExtractZipModalProps {
@@ -38,25 +42,14 @@ export function ExtractZipModal({
     event.preventDefault();
     const nextName = outputName.trim();
     const nextDestination = destination.trim();
-    if (
-      !nextName ||
-      nextName === "." ||
-      nextName === ".." ||
-      /[\\/]/.test(nextName) ||
-      nextName.includes("\0")
-    ) {
-      setError("名称无效，不能包含路径分隔符");
+    const nameError = validateEntryName(nextName, "名称");
+    if (nameError) {
+      setError(nameError);
       return;
     }
-    if (!nextDestination.startsWith("/")) {
-      setError("目标目录必须使用绝对路径");
-      return;
-    }
-    if (
-      nextDestination.split("/").includes("..") ||
-      nextDestination.includes("\0")
-    ) {
-      setError("目标目录路径无效");
+    const destinationError = validateAbsolutePath(nextDestination, "目标目录");
+    if (destinationError) {
+      setError(destinationError);
       return;
     }
 

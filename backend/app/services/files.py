@@ -6,7 +6,6 @@ import os
 import posixpath
 import shutil
 import stat
-import tempfile
 import time
 import uuid
 import zipfile
@@ -275,89 +274,15 @@ class FileService:
         archive_name: str,
         session: AuthSession | None,
     ) -> CompressResp:
-        base = normalize_path(path)
-        target = join_path(base, archive_name)
-        unique_names = list(dict.fromkeys(names))
-        if not unique_names:
-            raise ApiError(ErrorCode.PATH_INVALID, "请选择要压缩的项目")
-
-        if source == "local":
-            for name in unique_names:
-                self._validate_zip_source_local(join_path(base, name))
-            target_path = self._local_path(target)
-            if target_path.exists():
-                raise ApiError(ErrorCode.PATH_INVALID, "压缩包名称已存在")
-            try:
-                with zipfile.ZipFile(
-                    target_path,
-                    "x",
-                    compression=zipfile.ZIP_DEFLATED,
-                    allowZip64=True,
-                ) as archive:
-                    for name in unique_names:
-                        self._write_local_to_zip(
-                            join_path(base, name),
-                            name,
-                            archive,
-                        )
-            except ApiError:
-                target_path.unlink(missing_ok=True)
-                raise
-            except OSError as exc:
-                target_path.unlink(missing_ok=True)
-                raise self._operation_error(exc) from None
-        else:
-            with tempfile.TemporaryDirectory(prefix="opsdeck-zip-") as temp:
-                local_zip = Path(temp) / "archive.zip"
-                with self._remote(source, session) as sftp:
-                    try:
-                        for name in unique_names:
-                            self._validate_zip_source_remote(
-                                sftp,
-                                join_path(base, name),
-                            )
-                        with zipfile.ZipFile(
-                            local_zip,
-                            "x",
-                            compression=zipfile.ZIP_DEFLATED,
-                            allowZip64=True,
-                        ) as archive:
-                            for name in unique_names:
-                                self._write_remote_to_zip(
-                                    sftp,
-                                    join_path(base, name),
-                                    name,
-                                    archive,
-                                )
-                        try:
-                            sftp.lstat(target)
-                        except FileNotFoundError:
-                            pass
-                        else:
-                            raise ApiError(
-                                ErrorCode.PATH_INVALID,
-                                "压缩包名称已存在",
-                            )
-                        sftp.put(str(local_zip), target)
-                    except ApiError:
-                        raise
-                    except (
-                        OSError,
-                        EOFError,
-                        paramiko.SSHException,
-                        zipfile.BadZipFile,
-                    ) as exc:
-                        try:
-                            sftp.remove(target)
-                        except Exception:
-                            pass
-                        if isinstance(exc, (OSError, EOFError, paramiko.SSHException)):
-                            raise self._remote_operation_error(exc) from None
-                        raise ApiError(
-                            ErrorCode.INTERNAL_ERROR,
-                            "压缩失败",
-                        ) from None
-        return CompressResp(path=target)
+        return self.compress_with_progress(
+            source,
+            path,
+            names,
+            archive_name,
+            session,
+            lambda _stage, _done, _total: None,
+            lambda: False,
+        )
 
     def extract(
         self,
@@ -368,67 +293,16 @@ class FileService:
         session: AuthSession | None,
         output_name: str | None = None,
     ) -> ExtractResp:
-        archive_path = join_path(normalize_path(path), name)
-        destination = normalize_path(destination)
-        if not name.casefold().endswith(".zip"):
-            raise ApiError(ErrorCode.PATH_INVALID, "目前仅支持解压 ZIP 压缩包")
-        output_name = (output_name or name[:-4]).strip()
-        validate_name(output_name)
-        output_path = join_path(destination, output_name)
-
-        if source == "local":
-            try:
-                with zipfile.ZipFile(
-                    self._local_path(archive_path),
-                ) as archive:
-                    self._validate_zip_members(archive)
-                    self._extract_zip_local(
-                        archive,
-                        self._local_path(destination),
-                        output_name,
-                    )
-            except ApiError:
-                raise
-            except (OSError, zipfile.BadZipFile) as exc:
-                if isinstance(exc, zipfile.BadZipFile):
-                    raise ApiError(
-                        ErrorCode.PATH_INVALID,
-                        "压缩包损坏或不是有效的 ZIP 文件",
-                    ) from None
-                raise self._operation_error(exc) from None
-        else:
-            with tempfile.TemporaryDirectory(prefix="opsdeck-unzip-") as temp:
-                downloaded = Path(temp) / "archive.zip"
-                extracted = Path(temp) / "content"
-                with self._remote(source, session) as sftp:
-                    try:
-                        with sftp.open(archive_path, "rb") as remote_file:
-                            with downloaded.open("wb") as local_file:
-                                shutil.copyfileobj(remote_file, local_file)
-                        with zipfile.ZipFile(downloaded) as archive:
-                            self._validate_zip_members(archive)
-                            self._extract_zip_local(
-                                archive,
-                                extracted,
-                                output_name,
-                            )
-                        self._ensure_remote_directory(sftp, destination)
-                        self._check_remote_conflicts(
-                            sftp,
-                            extracted,
-                            destination,
-                        )
-                        self._upload_remote_tree(sftp, extracted, destination)
-                    except ApiError:
-                        raise
-                    except zipfile.BadZipFile:
-                        raise ApiError(
-                            ErrorCode.PATH_INVALID,
-                            "压缩包损坏或不是有效的 ZIP 文件",
-                        ) from None
-                    except (OSError, EOFError, paramiko.SSHException) as exc:
-                        raise self._remote_operation_error(exc) from None
-        return ExtractResp(destination=output_path)
+        return self.extract_with_progress(
+            source,
+            path,
+            name,
+            destination,
+            session,
+            output_name,
+            lambda _stage, _done, _total: None,
+            lambda: False,
+        )
 
     def compress_with_progress(
         self,
@@ -879,59 +753,6 @@ class FileService:
         relative_parts = PurePosixPath(path).parts[1:]
         return self.local_root.joinpath(*relative_parts)
 
-    def _validate_zip_source_local(self, path: str) -> None:
-        target = self._local_path(path)
-        try:
-            info = os.lstat(target)
-        except OSError as exc:
-            raise self._operation_error(exc) from None
-        if stat.S_ISLNK(info.st_mode):
-            raise ApiError(ErrorCode.PATH_INVALID, "暂不支持压缩符号链接")
-
-    def _write_local_to_zip(
-        self,
-        path: str,
-        archive_name: str,
-        archive: zipfile.ZipFile,
-    ) -> None:
-        target = self._local_path(path)
-        info = os.lstat(target)
-        if stat.S_ISLNK(info.st_mode):
-            raise ApiError(ErrorCode.PATH_INVALID, "暂不支持压缩符号链接")
-        if stat.S_ISDIR(info.st_mode):
-            archive.writestr(archive_name.rstrip("/") + "/", "")
-            for child in sorted(target.iterdir(), key=lambda item: item.name):
-                self._write_local_to_zip(
-                    str(PurePosixPath(path) / child.name),
-                    f"{archive_name.rstrip('/')}/{child.name}",
-                    archive,
-                )
-            return
-        if not stat.S_ISREG(info.st_mode):
-            raise ApiError(
-                ErrorCode.PATH_INVALID,
-                "只能压缩普通文件或目录",
-            )
-        archive.write(target, archive_name)
-
-    def _validate_zip_source_remote(
-        self,
-        sftp: paramiko.SFTPClient,
-        path: str,
-    ) -> None:
-        try:
-            info = sftp.lstat(path)
-        except (OSError, EOFError, paramiko.SSHException) as exc:
-            raise self._remote_operation_error(exc) from None
-        mode = info.st_mode or stat.S_IFREG
-        if stat.S_ISLNK(mode):
-            raise ApiError(ErrorCode.PATH_INVALID, "暂不支持压缩符号链接")
-        if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode)):
-            raise ApiError(
-                ErrorCode.PATH_INVALID,
-                "只能压缩普通文件或目录",
-            )
-
     def _scan_local_zip_entries(
         self,
         path: str,
@@ -1177,30 +998,6 @@ class FileService:
         if cancelled:
             raise ArchiveOperationCancelled(target)
 
-    def _write_remote_to_zip(
-        self,
-        sftp: paramiko.SFTPClient,
-        path: str,
-        archive_name: str,
-        archive: zipfile.ZipFile,
-    ) -> None:
-        self._validate_zip_source_remote(sftp, path)
-        info = sftp.lstat(path)
-        mode = info.st_mode or stat.S_IFREG
-        if stat.S_ISDIR(mode):
-            archive.writestr(archive_name.rstrip("/") + "/", "")
-            for name in sorted(sftp.listdir(path)):
-                self._write_remote_to_zip(
-                    sftp,
-                    join_path(path, name),
-                    f"{archive_name.rstrip('/')}/{name}",
-                    archive,
-                )
-            return
-        with sftp.open(path, "rb") as source:
-            with archive.open(archive_name, "w") as target:
-                shutil.copyfileobj(source, target)
-
     def _validate_zip_members(self, archive: zipfile.ZipFile) -> None:
         for member in archive.infolist():
             name = member.filename
@@ -1218,39 +1015,6 @@ class FileService:
                     ErrorCode.PATH_INVALID,
                     "压缩包包含不支持的符号链接或特殊文件",
                 )
-
-    def _extract_zip_local(
-        self,
-        archive: zipfile.ZipFile,
-        destination: Path,
-        archive_stem: str,
-    ) -> None:
-        targets = self._zip_extract_targets(archive, archive_stem)
-        if destination.exists() and not destination.is_dir():
-            raise ApiError(ErrorCode.PATH_INVALID, "解压目标不是目录")
-        for member, relative_path in targets:
-            target = destination.joinpath(*relative_path.parts)
-            if member.is_dir():
-                if target.exists() and not target.is_dir():
-                    raise ApiError(
-                        ErrorCode.PATH_INVALID,
-                        f"解压目标已存在同名文件：{member.filename}",
-                    )
-            elif target.exists():
-                raise ApiError(
-                    ErrorCode.PATH_INVALID,
-                    f"解压目标已存在同名文件：{member.filename}",
-                )
-        destination.mkdir(parents=True, exist_ok=True)
-        destination.joinpath(archive_stem).mkdir(exist_ok=True)
-        for member, relative_path in targets:
-            target = destination.joinpath(*relative_path.parts)
-            if member.is_dir():
-                target.mkdir(parents=True, exist_ok=True)
-                continue
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with archive.open(member) as source, target.open("xb") as output:
-                shutil.copyfileobj(source, output)
 
     def _extract_zip_local_with_progress(
         self,
@@ -1430,49 +1194,6 @@ class FileService:
                 continue
             if not stat.S_ISDIR(info.st_mode or 0):
                 raise ApiError(ErrorCode.PATH_INVALID, "解压目标不是目录")
-
-    def _check_remote_conflicts(
-        self,
-        sftp: paramiko.SFTPClient,
-        source: Path,
-        destination: str,
-    ) -> None:
-        for child in source.iterdir():
-            remote = join_path(destination, child.name)
-            try:
-                info = sftp.lstat(remote)
-            except FileNotFoundError:
-                continue
-            if child.is_dir() and stat.S_ISDIR(info.st_mode or 0):
-                self._check_remote_conflicts(sftp, child, remote)
-                continue
-            raise ApiError(
-                ErrorCode.PATH_INVALID,
-                f"解压目标已存在同名文件：{child.name}",
-            )
-
-    def _upload_remote_tree(
-        self,
-        sftp: paramiko.SFTPClient,
-        source: Path,
-        destination: str,
-    ) -> None:
-        for child in sorted(source.iterdir(), key=lambda item: item.name):
-            remote = join_path(destination, child.name)
-            if child.is_dir():
-                try:
-                    info = sftp.lstat(remote)
-                except FileNotFoundError:
-                    sftp.mkdir(remote)
-                else:
-                    if not stat.S_ISDIR(info.st_mode or 0):
-                        raise ApiError(
-                            ErrorCode.PATH_INVALID,
-                            f"解压目标已存在同名文件：{child.name}",
-                        )
-                self._upload_remote_tree(sftp, child, remote)
-            else:
-                sftp.put(str(child), remote)
 
     def _validate_trash_id(self, item_id: str) -> None:
         if (
