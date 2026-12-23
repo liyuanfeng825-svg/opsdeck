@@ -1,0 +1,1166 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<title>OpsDeck · 轻量运维工作台</title>
+<style>
+:root{
+  --bg:#0d1117; --panel:#161b22; --panel2:#1c2128; --border:#30363d;
+  --text:#c9d1d9; --muted:#8b949e; --accent:#2f81f7; --green:#3fb950;
+  --red:#f85149; --yellow:#d29922;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%}
+body{font-family:-apple-system,"Segoe UI","Microsoft YaHei",sans-serif;background:var(--bg);color:var(--text);font-size:13px;overflow:hidden}
+button{font-family:inherit;font-size:12px;cursor:pointer}
+input,select{font-family:inherit;font-size:12px;background:var(--bg);border:1px solid var(--border);color:var(--text);border-radius:4px;padding:6px 8px;outline:none}
+input:focus,select:focus{border-color:var(--accent)}
+.hidden{display:none!important}
+
+/* 按钮 */
+.btn{background:var(--panel2);border:1px solid var(--border);color:var(--text);padding:6px 12px;border-radius:5px;transition:.15s}
+.btn:hover{background:#262c36;border-color:#484f58}
+.btn.primary{background:#238636;border-color:#2ea043;color:#fff}
+.btn.primary:hover{background:#2ea043}
+.btn.danger{color:#ff7b72}
+.btn.danger:hover{background:#3d1519;border-color:#f85149}
+.btn.ghost{background:transparent;border-color:transparent}
+.btn.ghost:hover{background:var(--panel2)}
+.btn.block{width:100%;padding:9px}
+.icon-btn{background:transparent;border:none;color:var(--muted);font-size:15px;padding:2px 6px;border-radius:4px}
+.icon-btn:hover{background:var(--panel2);color:var(--text)}
+.dot{width:7px;height:7px;border-radius:50%;display:inline-block}
+.dot.ok{background:var(--green)}
+.dot.warn{background:var(--yellow)}
+.dot.err{background:var(--red)}
+
+/* 登录 */
+.login-wrap{height:100vh;display:flex;align-items:center;justify-content:center;background:radial-gradient(circle at 50% 30%,#161b22,#0d1117 70%)}
+.login-card{width:400px;background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:28px 28px 24px;box-shadow:0 12px 48px rgba(0,0,0,.5)}
+.brand{text-align:center;font-size:16px;font-weight:600;color:#e6edf3;margin-bottom:24px;letter-spacing:.5px}
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:14px}
+.field>label{font-size:12px;color:var(--muted)}
+.radios{display:flex;gap:16px;font-size:12px}
+.radios label{display:flex;align-items:center;gap:5px;cursor:pointer;color:var(--text)}
+.msg{font-size:12px;min-height:18px;margin-bottom:8px;color:var(--red)}
+.msg.info{color:var(--muted)}
+
+/* 布局 */
+.app{display:flex;flex-direction:column;height:100vh}
+.topbar{display:flex;align-items:center;gap:14px;padding:0 14px;height:44px;background:var(--panel);border-bottom:1px solid var(--border);flex-shrink:0}
+.logo{font-weight:600;color:#e6edf3;white-space:nowrap}
+.conn,.pool{font-size:12px;color:var(--muted);display:flex;align-items:center;gap:6px;white-space:nowrap}
+.spacer{flex:1}
+.main{flex:1;display:flex;min-height:0}
+
+/* 侧栏 */
+.sidebar{width:200px;flex-shrink:0;background:var(--panel);border-right:1px solid var(--border);display:flex;flex-direction:column}
+.side-head{display:flex;justify-content:space-between;align-items:center;padding:9px 10px;border-bottom:1px solid var(--border);font-size:12px;color:var(--muted)}
+.server-list{flex:1;overflow:auto;padding:4px}
+.server-item{padding:7px 8px;border-radius:6px;cursor:grab;border:1px solid transparent;margin-bottom:2px}
+.server-item:hover{background:var(--panel2)}
+.server-item.connected{border-color:transparent}
+.s-name{display:flex;align-items:center;gap:6px;font-size:12.5px;color:#e6edf3}
+.s-meta{font-size:11px;color:var(--muted);margin-left:13px}
+.s-status{font-size:11px;color:var(--muted);margin-left:13px;margin-top:2px}
+.server-item.connected .s-status{color:var(--green)}
+.server-item.connecting .s-status{color:var(--yellow)}
+.server-item.failed .s-status{color:var(--red)}
+.tag{font-size:10px;background:#1f6feb33;color:#58a6ff;border-radius:3px;padding:0 4px;margin-left:2px}
+
+/* 工作区 */
+.workspace{flex:1;display:flex;flex-direction:column;min-width:0}
+.fm-head{display:flex;align-items:center;gap:10px;padding:8px 12px;border-bottom:1px solid var(--border);flex-shrink:0}
+.fm-title{font-weight:600;color:#e6edf3;margin-right:6px}
+.fm-actions{display:flex;gap:6px}
+.active-hint{margin-left:auto;font-size:12px;color:var(--muted)}
+.active-hint b{color:var(--accent)}
+.panes{flex:1;display:flex;min-height:0}
+.pane{flex:1;display:flex;flex-direction:column;min-width:0;border:1px solid transparent;transition:.15s}
+.pane.active{border-color:var(--accent);box-shadow:inset 0 0 0 1px #2f81f722}
+.pane.drop-hover{background:#1f6feb22;border-color:var(--accent)!important;box-shadow:inset 0 0 0 2px #2f81f766}
+.pane-head{display:flex;align-items:center;gap:8px;padding:6px 10px;background:var(--panel2);border-bottom:1px solid var(--border);flex-shrink:0}
+.src-select{max-width:130px;padding:3px 6px}
+.pane-path{font-size:12px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pane-body{flex:1;overflow:auto;padding:4px 0}
+.file-row{display:flex;align-items:center;gap:8px;padding:4px 12px;cursor:pointer;user-select:none}
+.file-row:hover{background:var(--panel2)}
+.file-row.sel{background:#1f6feb33}
+.file-row .ico{width:16px;text-align:center;font-size:12px}
+.file-row .fname{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-row .fsize{font-size:11px;color:var(--muted)}
+.file-row.parent{color:var(--muted)}
+.empty{padding:20px;text-align:center;color:var(--muted);font-size:12px}
+
+/* 队列 */
+.queue{padding:0 12px;flex-shrink:0}
+.queue-item{display:flex;align-items:center;gap:8px;font-size:12px;padding:4px 0;color:var(--muted)}
+.bar{flex:1;height:5px;background:var(--panel2);border-radius:3px;overflow:hidden;max-width:220px}
+.bar>i{display:block;height:100%;background:var(--accent);width:0;transition:width .3s}
+
+/* 底部 */
+.bottom{height:230px;display:flex;flex-direction:column;background:var(--panel);border-top:1px solid var(--border);flex-shrink:0;transition:height .2s}
+.bottom.collapsed{height:37px}
+.bottom-tabs{display:flex;align-items:center;gap:6px;padding:0 10px;height:36px;border-bottom:1px solid var(--border);flex-shrink:0}
+.tabs{display:flex;gap:4px;align-items:center;overflow-x:auto}
+.tab{display:flex;align-items:center;gap:6px;padding:5px 12px;border-radius:5px 5px 0 0;font-size:12px;color:var(--muted);cursor:pointer;white-space:nowrap;border:1px solid transparent;border-bottom:none}
+.tab:hover{background:var(--panel2);color:var(--text)}
+.tab.active{background:var(--bg);color:#e6edf3;border-color:var(--border)}
+.tab.add{color:var(--muted);font-size:14px;padding:3px 10px}
+.bottom-body{flex:1;display:flex;min-height:0}
+.term{flex:1;overflow:auto;padding:8px 14px;font-family:"SF Mono",Consolas,Monaco,monospace;font-size:12px;line-height:1.6;white-space:pre-wrap}
+.term-block{border:1px solid var(--border);border-radius:5px;margin:6px 0;overflow:hidden}
+.term-block-head{padding:4px 10px;background:var(--panel2);font-size:11.5px;display:flex;align-items:center;gap:6px}
+.term-block pre{padding:8px 12px;font-family:inherit;white-space:pre-wrap;color:#adbac7}
+.ok{color:var(--green)}
+.err{color:var(--red)}
+.prompt{color:#58a6ff}
+.cursor{background:var(--text);color:var(--bg);animation:blink 1s steps(2) infinite}
+@keyframes blink{50%{opacity:0}}
+.logpane{width:340px;flex-shrink:0;border-left:1px solid var(--border);display:flex;flex-direction:column}
+.log-head{padding:6px 12px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--border);background:var(--panel2)}
+.log-list{flex:1;overflow:auto;padding:6px 12px;font-size:12px;line-height:1.7}
+.log-item{padding:6px 0;border-bottom:1px dashed #21262d}
+.log-time{color:var(--muted);font-size:11px}
+.log-act{color:#e6edf3}
+.log-detail{color:var(--muted);font-size:11.5px;word-break:break-all}
+.log-ok{color:var(--green)}
+.log-fail{color:var(--red)}
+
+/* 弹窗 */
+.mask{position:fixed;inset:0;background:rgba(1,4,9,.72);display:flex;align-items:center;justify-content:center;z-index:100}
+.modal{background:var(--panel);border:1px solid var(--border);border-radius:9px;width:480px;max-height:90vh;overflow:auto;box-shadow:0 16px 48px rgba(0,0,0,.6)}
+.modal-head{padding:13px 16px;border-bottom:1px solid var(--border);font-weight:600;color:#e6edf3;display:flex;justify-content:space-between;align-items:center}
+.modal-body{padding:16px;display:flex;flex-direction:column;gap:13px}
+.modal-foot{padding:12px 16px;border-top:1px solid var(--border);display:flex;justify-content:flex-end;gap:8px}
+.row{display:flex;flex-direction:column;gap:6px}
+.row>label{font-size:12px;color:var(--muted)}
+.row-inline{display:flex;gap:8px;align-items:center}
+.checks{display:flex;flex-direction:column;gap:7px}
+.checks label{display:flex;align-items:center;gap:7px;cursor:pointer;font-size:12.5px}
+.chk-hint{font-size:11px;color:var(--muted)}
+.sel-list{border:1px solid var(--border);border-radius:5px;padding:8px 10px;font-size:12px;color:var(--muted);max-height:110px;overflow:auto}
+.sel-list div{color:var(--text);line-height:1.7}
+.radio-line{display:flex;gap:18px;font-size:12.5px}
+.radio-line label{display:flex;align-items:center;gap:6px;cursor:pointer}
+.tip{font-size:11.5px;color:var(--muted);line-height:1.6}
+</style>
+</head>
+<body>
+
+<!-- ================= 登录页 ================= -->
+<div id="loginView" class="login-wrap">
+  <div class="login-card">
+    <div class="brand">OpsDeck · 轻量运维工作台</div>
+    <div class="field"><label>主服务器地址</label><input id="loginHost" value="192.168.10.167"></div>
+    <div class="field"><label>SSH 端口</label><input id="loginPort" value="22"></div>
+    <div class="field"><label>用户名</label><input id="loginUser" value="root"></div>
+    <div class="field"><label>认证方式</label>
+      <div class="radios">
+        <label><input type="radio" name="loginAuth" checked> 密码</label>
+        <label><input type="radio" name="loginAuth"> 私钥</label>
+      </div>
+    </div>
+    <div class="field"><label>密码</label><input type="password" id="loginPass" value="********"></div>
+    <div id="loginMsg" class="msg"></div>
+    <button id="loginBtn" class="btn primary block">登  录</button>
+  </div>
+</div>
+
+<!-- ================= 工作台 ================= -->
+<div id="appView" class="app hidden">
+  <header class="topbar">
+    <div class="logo">OpsDeck · 轻量运维工作台</div>
+    <div class="conn"><span id="mainConn">root@192.168.10.167:22</span> <span class="dot ok"></span>已连接</div>
+    <div class="pool" id="poolInfo">连接池 1/1</div>
+    <div class="spacer"></div>
+    <button class="btn" id="btnScript">执行脚本</button>
+    <button class="btn" id="btnLayout">保存布局</button>
+    <button class="btn danger" id="btnLogout">注销</button>
+  </header>
+
+  <div class="main">
+    <aside class="sidebar">
+      <div class="side-head">
+        <span>服务器 (<span id="serverCount">1</span>)</span>
+        <div>
+          <button class="icon-btn" id="btnAdd" title="添加服务器">＋</button>
+          <button class="icon-btn" id="btnRefresh" title="刷新状态">⟳</button>
+        </div>
+      </div>
+      <div class="server-list" id="serverList"></div>
+    </aside>
+
+    <section class="workspace">
+      <div class="fm-head">
+        <span class="fm-title">文件管理</span>
+        <div class="fm-actions">
+          <button class="btn" id="btnUpload">⬆ 上传</button>
+          <button class="btn" id="btnDownload">⬇ 下载</button>
+          <button class="btn" id="btnRefreshPane">⟳ 刷新</button>
+          <button class="btn" id="btnMkdir">新建目录</button>
+          <button class="btn" id="btnDelete">删除</button>
+        </div>
+        <div class="active-hint">当前操作：<b id="activeHint">右面板</b></div>
+      </div>
+
+      <div class="panes">
+        <div class="pane" data-pane="left" id="paneLeft">
+          <div class="pane-head">
+            <select id="selLeft" class="src-select"></select>
+            <span class="pane-path" id="pathLeft">/</span>
+          </div>
+          <div class="pane-body" id="bodyLeft"></div>
+        </div>
+        <div class="pane" data-pane="right" id="paneRight">
+          <div class="pane-head">
+            <select id="selRight" class="src-select"></select>
+            <span class="pane-path" id="pathRight">/</span>
+          </div>
+          <div class="pane-body" id="bodyRight"></div>
+        </div>
+      </div>
+
+      <div class="queue" id="queue"></div>
+    </section>
+  </div>
+
+  <div class="bottom" id="bottom">
+    <div class="bottom-tabs">
+      <div class="tabs" id="termTabs"></div>
+      <div class="spacer"></div>
+      <button class="btn ghost" id="btnLog">操作日志</button>
+      <button class="btn ghost" id="btnHideBottom">⏷ 隐藏</button>
+    </div>
+    <div class="bottom-body" id="bottomBody">
+      <div class="term" id="term"></div>
+      <div class="logpane hidden" id="logPane">
+        <div class="log-head">操作日志 · 实时</div>
+        <div class="log-list" id="logList"></div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<div id="modalRoot"></div>
+
+<script>
+/* ===================== 模拟数据 ===================== */
+const FS = {
+  local: {
+    '/Users/me': [
+      {name:'ops', type:'dir'},
+      {name:'Downloads', type:'dir'},
+      {name:'notes.txt', type:'file', size:'1.2 KB'}
+    ],
+    '/Users/me/ops': [
+      {name:'打包', type:'dir'},
+      {name:'nginx.conf', type:'file', size:'4.5 KB'},
+      {name:'deploy.sh', type:'file', size:'2.1 KB'},
+      {name:'release.tar.gz', type:'file', size:'38.4 MB'}
+    ],
+    '/Users/me/ops/打包': [
+      {name:'app-2024.zip', type:'file', size:'12.0 MB'}
+    ],
+    '/Users/me/Downloads': [
+      {name:'backup.tar.gz', type:'file', size:'88.1 MB'}
+    ]
+  },
+  master: {
+    '/root': [
+      {name:'deploy', type:'dir'},
+      {name:'README.md', type:'file', size:'2.0 KB'},
+      {name:'start.sh', type:'file', size:'1.1 KB'}
+    ],
+    '/root/deploy': [
+      {name:'logs', type:'dir'},
+      {name:'app', type:'dir'},
+      {name:'deploy.sh', type:'file', size:'2.1 KB'},
+      {name:'release.tar.gz', type:'file', size:'38.4 MB'}
+    ],
+    '/root/deploy/logs': [{name:'app.log', type:'file', size:'5.6 MB'}],
+    '/root/deploy/app': [{name:'main.jar', type:'file', size:'24.3 MB'}]
+  },
+  'web-01': {
+    '/root': [{name:'deploy.sh', type:'file', size:'2.1 KB'}],
+    '/var/www': [{name:'html', type:'dir'}],
+    '/var/www/html': [
+      {name:'static', type:'dir'},
+      {name:'assets', type:'dir'},
+      {name:'index.html', type:'file', size:'3.2 KB'},
+      {name:'nginx.conf', type:'file', size:'4.5 KB'}
+    ],
+    '/var/www/html/static': [{name:'logo.png', type:'file', size:'12 KB'}],
+    '/var/www/html/assets': [{name:'app.js', type:'file', size:'88 KB'}]
+  },
+  'db-01': {
+    '/root': [{name:'backup', type:'dir'}],
+    '/root/backup': [{name:'mysql-all.sql.gz', type:'file', size:'1.2 GB'}],
+    '/data': [{name:'mysql', type:'dir'}],
+    '/data/mysql': [{name:'ibdata1', type:'file', size:'512 MB'}]
+  },
+  'cache-01': {
+    '/root': [{name:'redis.conf', type:'file', size:'3.1 KB'}]
+  }
+};
+
+/* ===================== 状态 ===================== */
+const state = {
+  servers: [
+    {id:'master', name:'master', host:'192.168.10.167', port:22, user:'root', status:'connected', isMain:true}
+  ],
+  panels: {
+    left:  {source:'local', path:'/Users/me', sel:new Set()},
+    right: {source:'master', path:'/root', sel:new Set()}
+  },
+  activePane: 'right',
+  terminals: {
+    master: {name:'master', html:'<div class="term-line"><span class="prompt">[root@master ~]# </span><span class="cursor">_</span></div>'}
+  },
+  termOrder: ['master'],
+  activeTerm: 'master',
+  logOpen: false,
+  bottomCollapsed: false,
+  logs: [],
+  queue: [],
+  draggingServer: null,
+  draggingFiles: null
+};
+
+/* ===================== 工具 ===================== */
+const $ = id => document.getElementById(id);
+const cap = s => s[0].toUpperCase() + s.slice(1);
+const now = () => new Date().toTimeString().slice(0,8);
+function joinPath(base, name){
+  if(base === '/') return '/' + name;
+  return base.replace(/\/$/,'') + '/' + name;
+}
+function parentPath(p){
+  const i = p.lastIndexOf('/');
+  if(i <= 0) return '/';
+  return p.slice(0, i);
+}
+function defaultPath(source){ return source === 'local' ? '/Users/me' : '/root'; }
+function getEntries(source, path){ return (FS[source] && FS[source][path]) || []; }
+function serverById(id){ return state.servers.find(s => s.id === id); }
+function sourceLabel(src){ return src === 'local' ? '本机' : src; }
+
+/* ===================== 登录 ===================== */
+$('loginBtn').addEventListener('click', () => {
+  const btn = $('loginBtn'), msg = $('loginMsg');
+  msg.className = 'msg info';
+  msg.textContent = '⟳ 正在建立 SSH 连接...';
+  btn.disabled = true;
+  setTimeout(() => {
+    btn.disabled = false;
+    msg.textContent = '';
+    const host = $('loginHost').value || '192.168.10.167';
+    const user = $('loginUser').value || 'root';
+    const port = $('loginPort').value || '22';
+    $('mainConn').textContent = `${user}@${host}:${port}`;
+    $('loginView').classList.add('hidden');
+    $('appView').classList.remove('hidden');
+    state.servers[0].host = host;
+    state.servers[0].user = user;
+    state.servers[0].port = port;
+    addLog('登录', `主服务器 ${user}@${host}:${port}`, '结果: 成功', true);
+    renderAll();
+  }, 1000);
+});
+
+/* ===================== 渲染：服务器列表 ===================== */
+function renderServers(){
+  const el = $('serverList');
+  el.innerHTML = state.servers.map(s => {
+    const cls = s.status === 'connected' ? 'connected' : s.status === 'connecting' ? 'connecting' : 'failed';
+    const stxt = s.status === 'connected' ? '● 已连接' : s.status === 'connecting' ? '⟳ 连接中' : '✖ 连接失败';
+    return `<div class="server-item ${cls}" draggable="true" data-id="${s.id}">
+      <div class="s-name"><span class="dot ${s.status==='connected'?'ok':s.status==='connecting'?'warn':'err'}"></span>${s.name}${s.isMain?'<span class="tag">主</span>':''}</div>
+      <div class="s-meta">${s.host} · ${s.user}</div>
+      <div class="s-status">${stxt}</div>
+    </div>`;
+  }).join('');
+
+  $('serverCount').textContent = state.servers.length;
+  const conn = state.servers.filter(s => s.status === 'connected').length;
+  $('poolInfo').textContent = `连接池 ${conn}/${state.servers.length}`;
+
+  el.querySelectorAll('.server-item').forEach(item => {
+    const id = item.dataset.id;
+    item.addEventListener('dragstart', e => {
+      state.draggingServer = id;
+      e.dataTransfer.effectAllowed = 'copy';
+      e.dataTransfer.setData('text/plain', id);
+    });
+    item.addEventListener('dragend', () => { state.draggingServer = null; });
+    item.addEventListener('click', () => {
+      const s = serverById(id);
+      if(s.status !== 'connected') return;
+      switchSource(state.activePane, id);
+      renderAll();
+    });
+  });
+}
+
+/* ===================== 渲染：二分屏 ===================== */
+function renderPanes(){
+  ['left','right'].forEach(p => {
+    const panel = state.panels[p];
+    const sel = $('sel' + cap(p));
+
+    // 数据源下拉
+    const opts = [{v:'local', label:'本机', disabled:false}].concat(
+      state.servers.map(s => ({v:s.id, label:s.name, disabled: s.status !== 'connected'}))
+    );
+    sel.innerHTML = opts.map(o =>
+      `<option value="${o.v}" ${o.disabled?'disabled':''} ${o.v===panel.source?'selected':''}>${o.label}</option>`
+    ).join('');
+    sel.onchange = () => {
+      switchSource(p, sel.value);
+      renderAll();
+    };
+
+    $('path' + cap(p)).textContent = panel.path;
+
+    // 文件列表
+    const body = $('body' + cap(p));
+    const entries = getEntries(panel.source, panel.path);
+    let html = `<div class="file-row parent" data-act="up"><span class="ico">↩</span><span class="fname">..</span></div>`;
+    entries.forEach(e => {
+      const isSel = panel.sel.has(e.name);
+      html += `<div class="file-row ${isSel?'sel':''}" draggable="true" data-name="${e.name}" data-type="${e.type}">
+        <span class="ico">${e.type==='dir'?'📁':'📄'}</span>
+        <span class="fname">${e.name}${e.type==='dir'?'/':''}</span>
+        <span class="fsize">${e.size||''}</span>
+      </div>`;
+    });
+    if(!entries.length) html += `<div class="empty">空目录</div>`;
+    body.innerHTML = html;
+
+    // 面板点击激活
+    const paneEl = $('pane' + cap(p));
+    paneEl.onclick = () => {
+      if(state.activePane !== p){ state.activePane = p; renderAll(); }
+    };
+
+    // 文件行事件
+    body.querySelectorAll('.file-row').forEach(row => {
+      if(row.dataset.act === 'up'){
+        row.ondblclick = () => {
+          panel.path = parentPath(panel.path);
+          panel.sel.clear();
+          renderAll();
+        };
+        return;
+      }
+      const name = row.dataset.name, type = row.dataset.type;
+
+      row.onclick = e => {
+        state.activePane = p;
+        if(e.ctrlKey || e.metaKey){
+          panel.sel.has(name) ? panel.sel.delete(name) : panel.sel.add(name);
+        } else {
+          const only = panel.sel.size === 1 && panel.sel.has(name);
+          panel.sel.clear();
+          if(!only) panel.sel.add(name);
+        }
+        renderAll();
+      };
+
+      row.ondblclick = () => {
+        if(type === 'dir'){
+          panel.path = joinPath(panel.path, name);
+          panel.sel.clear();
+          renderAll();
+        }
+      };
+
+      row.ondragstart = e => {
+        if(!panel.sel.has(name)){ panel.sel.clear(); panel.sel.add(name); renderAll(); }
+        state.draggingFiles = {pane:p, names:[...panel.sel]};
+        e.dataTransfer.effectAllowed = 'copy';
+        e.dataTransfer.setData('text/plain','files');
+      };
+      row.ondragend = () => { state.draggingFiles = null; };
+    });
+
+    // 面板放置
+    paneEl.ondragover = e => { e.preventDefault(); paneEl.classList.add('drop-hover'); };
+    paneEl.ondragleave = () => paneEl.classList.remove('drop-hover');
+    paneEl.ondrop = e => {
+      e.preventDefault();
+      paneEl.classList.remove('drop-hover');
+      if(state.draggingServer){
+        const id = state.draggingServer;
+        state.draggingServer = null;
+        if(serverById(id).status === 'connected'){
+          switchSource(p, id);
+          state.activePane = p;
+          renderAll();
+        }
+        return;
+      }
+      if(state.draggingFiles){
+        const {pane:fromPane, names} = state.draggingFiles;
+        state.draggingFiles = null;
+        if(fromPane === p) return;
+        doTransfer(fromPane, p, names);
+      }
+    };
+  });
+
+  // 激活态
+  $('paneLeft').classList.toggle('active', state.activePane === 'left');
+  $('paneRight').classList.toggle('active', state.activePane === 'right');
+  $('activeHint').textContent = state.activePane === 'left' ? '左面板' : '右面板';
+}
+
+function switchSource(pane, source){
+  const panel = state.panels[pane];
+  panel.source = source;
+  panel.path = defaultPath(source);
+  panel.sel.clear();
+  // 首次打开服务器时创建终端 tab
+  if(source !== 'local' && !state.terminals[source]){
+    state.terminals[source] = {
+      name: source,
+      html: `<div class="term-line"><span class="prompt">[root@${source} ~]# </span><span class="cursor">_</span></div>`
+    };
+    state.termOrder.push(source);
+    state.activeTerm = source;
+  }
+}
+
+/* ===================== 传输 ===================== */
+function doTransfer(fromPane, toPane, names){
+  const from = state.panels[fromPane], to = state.panels[toPane];
+  if(!names.length) return;
+
+  let action = '复制';
+  if(from.source === 'local') action = '上传';
+  else if(to.source === 'local') action = '下载';
+
+  const fromLabel = `${sourceLabel(from.source)}:${from.path}`;
+  const toLabel = `${sourceLabel(to.source)}:${to.path}`;
+
+  names.forEach(n => enqueue(n, fromLabel, toLabel, action));
+  from.sel.clear();
+  renderAll();
+}
+
+function enqueue(name, fromLabel, toLabel, action){
+  const item = {id: Math.random().toString(36).slice(2), name, fromLabel, toLabel, action, progress:0, done:false};
+  state.queue.push(item);
+  renderQueue();
+
+  const timer = setInterval(() => {
+    item.progress += 12 + Math.random()*15;
+    if(item.progress >= 100){
+      item.progress = 100;
+      item.done = true;
+      clearInterval(timer);
+      addLog(action, name, `${fromLabel} → ${toLabel} · 结果: 成功`, true);
+    }
+    renderQueue();
+  }, 260);
+}
+
+function renderQueue(){
+  const el = $('queue');
+  if(!state.queue.length){ el.innerHTML=''; return; }
+  const active = state.queue.filter(q => !q.done);
+  el.innerHTML = state.queue.slice(-4).map(q => `
+    <div class="queue-item">
+      <span>${q.action}</span>
+      <span style="color:var(--text)">${q.name}</span>
+      <div class="bar"><i style="width:${Math.min(q.progress,100)}%"></i></div>
+      <span>${q.done ? '<span class="ok">完成</span>' : Math.min(Math.floor(q.progress),100)+'%'}</span>
+    </div>
+  `).join('');
+  if(!active.length && state.queue.length){
+    // 全部完成后保留短暂展示
+  }
+}
+
+/* ===================== 底部：终端 / 日志 ===================== */
+function renderTabs(){
+  const el = $('termTabs');
+  el.innerHTML = state.termOrder.map(id => {
+    const t = state.terminals[id];
+    return `<div class="tab ${state.activeTerm===id?'active':''}" data-id="${id}">
+      ${t.name} <span class="dot ok"></span>
+    </div>`;
+  }).join('') + `<div class="tab add" id="tabAdd">＋</div>`;
+
+  el.querySelectorAll('.tab[data-id]').forEach(tab => {
+    tab.onclick = () => { state.activeTerm = tab.dataset.id; renderTabs(); renderTerm(); };
+  });
+  const addBtn = $('tabAdd');
+  if(addBtn) addBtn.onclick = openNewTerminal;
+}
+
+function renderTerm(){
+  const t = state.terminals[state.activeTerm];
+  $('term').innerHTML = t ? t.html : '';
+  $('term').scrollTop = $('term').scrollHeight;
+}
+
+function renderLog(){
+  const el = $('logList');
+  if(!state.logs.length){
+    el.innerHTML = '<div class="empty">暂无记录</div>';
+    return;
+  }
+  el.innerHTML = state.logs.map(l => `
+    <div class="log-item">
+      <div class="log-time">${l.time}</div>
+      <div class="log-act">${l.action} <span class="${l.ok?'log-ok':'log-fail'}">${l.ok?'成功':'失败'}</span></div>
+      <div class="log-detail">${l.obj}</div>
+      <div class="log-detail">${l.detail}</div>
+    </div>
+  `).join('');
+}
+
+function addLog(action, obj, detail, ok){
+  state.logs.unshift({time: now(), action, obj, detail, ok});
+  if(state.logs.length > 60) state.logs.pop();
+  renderLog();
+}
+
+/* ===================== 整体渲染 ===================== */
+function renderAll(){
+  renderServers();
+  renderPanes();
+  renderTabs();
+  renderTerm();
+  renderLog();
+  renderQueue();
+}
+
+/* ===================== 弹窗通用 ===================== */
+function modal(html){
+  $('modalRoot').innerHTML = `<div class="mask">${html}</div>`;
+  const mask = $('modalRoot').querySelector('.mask');
+  mask.onclick = e => { if(e.target === mask) closeModal(); };
+}
+function closeModal(){ $('modalRoot').innerHTML = ''; }
+
+/* ===================== 添加服务器 ===================== */
+$('btnAdd').onclick = () => {
+  const n = state.servers.length;
+  const preset = n === 1
+    ? {name:'web-01', host:'10.20.1.21'}
+    : n === 2
+      ? {name:'db-01', host:'10.20.1.22'}
+      : {name:'', host:''};
+
+  modal(`
+    <div class="modal">
+      <div class="modal-head">添加服务器 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row"><label>名称</label><input id="mName" value="${preset.name}"></div>
+        <div class="row"><label>主机地址</label><input id="mHost" value="${preset.host}"></div>
+        <div class="row"><label>SSH 端口</label><input id="mPort" value="22"></div>
+        <div class="row"><label>用户名</label><input id="mUser" value="root"></div>
+        <div class="row">
+          <label>认证方式</label>
+          <div class="radio-line">
+            <label><input type="radio" name="authMode" value="reuse" checked> 复用主连接凭据</label>
+            <label><input type="radio" name="authMode" value="own"> 独立凭据</label>
+          </div>
+          <div class="tip" id="authTip">复用：不单独输入密码，沿用登录主服务器时填写的账号与密码。</div>
+        </div>
+        <div class="row hidden" id="pwdRow"><label>密码</label><input type="password" id="mPass" value=""></div>
+        <div class="row"><label>备注</label><input id="mNote" value="生产节点"></div>
+        <div class="tip" id="testResult"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" id="mTest">测试连接</button>
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="mSave">保存</button>
+      </div>
+    </div>
+  `);
+
+  document.querySelectorAll('input[name=authMode]').forEach(r => {
+    r.onchange = () => {
+      const own = document.querySelector('input[name=authMode]:checked').value === 'own';
+      $('pwdRow').classList.toggle('hidden', !own);
+      $('authTip').textContent = own
+        ? '独立：为这台服务器单独填写用户名与密码/私钥。'
+        : '复用：不单独输入密码，沿用登录主服务器时填写的账号与密码。';
+    };
+  });
+
+  $('mTest').onclick = () => {
+    $('testResult').innerHTML = '<span style="color:var(--yellow)">⟳ 连接中...</span>';
+    setTimeout(() => {
+      $('testResult').innerHTML = '<span class="ok">✔ 连接成功 耗时 0.28s</span>';
+    }, 700);
+  };
+
+  $('mSave').onclick = () => {
+    const name = $('mName').value.trim() || 'server' + (state.servers.length + 1);
+    const host = $('mHost').value.trim();
+    if(!host){ $('testResult').innerHTML = '<span class="err">✖ 主机地址不能为空</span>'; return; }
+
+    const srv = {id:name, name, host, port:$('mPort').value, user:$('mUser').value, status:'connecting'};
+    state.servers.push(srv);
+    if(!FS[name]) FS[name] = {'/root': [{name:'README.md', type:'file', size:'1.0 KB'}]};
+    closeModal();
+    renderAll();
+    addLog('添加服务器', `${name} (${host})`, '结果: 连接中', true);
+
+    setTimeout(() => {
+      srv.status = 'connected';
+      renderAll();
+      addLog('连接', name, '结果: 成功', true);
+    }, 1100);
+  };
+};
+
+/* ===================== 刷新服务器状态 ===================== */
+$('btnRefresh').onclick = () => {
+  state.servers.forEach(s => {
+    if(s.status === 'failed'){
+      s.status = 'connecting';
+      renderAll();
+      setTimeout(() => { s.status = 'connected'; renderAll(); addLog('重连', s.name, '结果: 成功', true); }, 900);
+    }
+  });
+  renderAll();
+  addLog('刷新', '服务器列表', '重新探测全部连接', true);
+};
+
+/* ===================== 上传 ===================== */
+$('btnUpload').onclick = () => {
+  const tp = state.panels[state.activePane];
+  const other = state.panels[state.activePane === 'left' ? 'right' : 'left'];
+
+  // 目标服务器：激活面板是服务器则用它，否则取第一个已连接的
+  let targetServer = tp.source !== 'local'
+    ? tp.source
+    : (other.source !== 'local' ? other.source : (state.servers.find(s => s.status === 'connected') || {}).id);
+
+  // 目标目录：激活面板选中的文件夹 > 面板当前目录
+  let targetDir = tp.source !== 'local' ? tp.path : '/root';
+  if(tp.source !== 'local' && tp.sel.size === 1){
+    const selName = [...tp.sel][0];
+    const e = getEntries(tp.source, tp.path).find(x => x.name === selName);
+    if(e && e.type === 'dir') targetDir = joinPath(tp.path, selName);
+  }
+
+  // 本机来源文件
+  const localPane = state.panels.left.source === 'local' ? state.panels.left
+                   : state.panels.right.source === 'local' ? state.panels.right : null;
+  let localFiles = localPane ? [...localPane.sel].map(n => joinPath(localPane.path, n)) : [];
+  if(!localFiles.length) localFiles = ['/Users/me/ops/nginx.conf'];
+
+  const connServers = state.servers.filter(s => s.status === 'connected');
+
+  modal(`
+    <div class="modal">
+      <div class="modal-head">上传 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row">
+          <label>本机文件</label>
+          <div class="row-inline">
+            <input id="upSrc" style="flex:1" value="${localPane ? localPane.path : '/Users/me/ops'}">
+            <button class="btn" id="upPick">选择...</button>
+          </div>
+          <div class="sel-list" id="upList">
+            ${localFiles.map(f => `<div>📄 ${f}</div>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <label>目标服务器</label>
+          <select id="upServer">
+            ${connServers.map(s => `<option value="${s.id}" ${s.id===targetServer?'selected':''}>${s.name} (${s.host})</option>`).join('')}
+            ${state.servers.filter(s=>s.status!=='connected').map(s => `<option disabled>${s.name} (未连接)</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <label>目标目录</label>
+          <input id="upDir" value="${targetDir}">
+          <div class="tip">默认取激活面板的当前目录；若面板中选中了文件夹，则取该文件夹。</div>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="upDo">上传</button>
+      </div>
+    </div>
+  `);
+
+  $('upPick').onclick = () => {
+    $('upList').innerHTML = '<div style="color:var(--muted)">已打开本机文件选择器（原型示意）</div>';
+  };
+
+  $('upServer').onchange = () => {
+    const sid = $('upServer').value;
+    if(state.panels.left.source === sid) $('upDir').value = state.panels.left.path;
+    else if(state.panels.right.source === sid) $('upDir').value = state.panels.right.path;
+    else $('upDir').value = '/root';
+  };
+
+  $('upDo').onclick = () => {
+    const sid = $('upServer').value;
+    const dir = $('upDir').value.trim() || '/root';
+    const files = [...$('upList').querySelectorAll('div')].map(d => d.textContent.replace(/^📄\s*/, '')).filter(Boolean);
+    closeModal();
+    files.forEach(f => {
+      const name = f.split('/').pop();
+      enqueue(name, `本机:${f}`, `${sid}:${dir}`, '上传');
+    });
+  };
+};
+
+/* ===================== 下载 ===================== */
+$('btnDownload').onclick = () => {
+  const tp = state.panels[state.activePane];
+
+  let sourceServer = tp.source !== 'local'
+    ? tp.source
+    : (state.servers.find(s => s.status === 'connected') || {}).id;
+
+  let sourceFiles = tp.source !== 'local'
+    ? [...tp.sel].map(n => joinPath(tp.path, n))
+    : [];
+
+  if(!sourceFiles.length) sourceFiles = [joinPath(defaultPath(sourceServer), 'README.md')];
+
+  const localPane = state.panels.left.source === 'local' ? state.panels.left
+                  : state.panels.right.source === 'local' ? state.panels.right : null;
+  const saveDir = localPane ? localPane.path : '/Users/me/Downloads';
+
+  const connServers = state.servers.filter(s => s.status === 'connected');
+
+  modal(`
+    <div class="modal">
+      <div class="modal-head">下载 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row">
+          <label>来源服务器</label>
+          <select id="downServer">
+            ${connServers.map(s => `<option value="${s.id}" ${s.id===sourceServer?'selected':''}>${s.name} (${s.host})</option>`).join('')}
+          </select>
+        </div>
+        <div class="row">
+          <label>来源文件</label>
+          <div class="row-inline">
+            <input id="downSrc" style="flex:1" value="${sourceFiles.join(', ')}">
+            <button class="btn" id="downPick">选择...</button>
+          </div>
+          <div class="sel-list" id="downList">
+            ${sourceFiles.map(f => `<div>📄 ${f}</div>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <label>保存到</label>
+          <input id="downDir" value="${saveDir}">
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="downDo">下载</button>
+      </div>
+    </div>
+  `);
+
+  $('downServer').onchange = () => {
+    const sid = $('downServer').value;
+    if(state.panels.left.source === sid){
+      $('downSrc').value = state.panels.left.path;
+      $('downList').innerHTML = `<div>📄 ${state.panels.left.path}</div>`;
+    } else if(state.panels.right.source === sid){
+      $('downSrc').value = state.panels.right.path;
+      $('downList').innerHTML = `<div>📄 ${state.panels.right.path}</div>`;
+    } else {
+      $('downSrc').value = '/root';
+      $('downList').innerHTML = '<div>📄 /root</div>';
+    }
+  };
+
+  $('downPick').onclick = () => {
+    $('downList').innerHTML = '<div style="color:var(--muted)">已打开远程目录树（原型示意）</div>';
+  };
+
+  $('downDo').onclick = () => {
+    const sid = $('downServer').value;
+    const dir = $('downDir').value.trim() || '/Users/me/Downloads';
+    const files = [...$('downList').querySelectorAll('div')].map(d => d.textContent.replace(/^📄\s*/, '')).filter(Boolean);
+    closeModal();
+    files.forEach(f => {
+      const name = f.split('/').pop();
+      enqueue(name, `${sid}:${f}`, `本机:${dir}`, '下载');
+    });
+  };
+};
+
+/* ===================== 刷新面板 ===================== */
+$('btnRefreshPane').onclick = () => {
+  const p = state.panels[state.activePane];
+  addLog('刷新', `${sourceLabel(p.source)}:${p.path}`, '目录已刷新', true);
+  renderAll();
+};
+
+/* ===================== 新建目录 ===================== */
+$('btnMkdir').onclick = () => {
+  const p = state.panels[state.activePane];
+  modal(`
+    <div class="modal" style="width:380px">
+      <div class="modal-head">新建目录 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row"><label>位置</label><input value="${sourceLabel(p.source)}:${p.path}" disabled></div>
+        <div class="row"><label>名称</label><input id="mkName" placeholder="new_folder"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="mkDo">创建</button>
+      </div>
+    </div>
+  `);
+  $('mkDo').onclick = () => {
+    const name = ($('mkName').value || 'new_folder').trim();
+    if(!FS[p.source]) FS[p.source] = {};
+    if(!FS[p.source][p.path]) FS[p.source][p.path] = [];
+    FS[p.source][p.path].push({name, type:'dir'});
+    closeModal();
+    addLog('新建目录', `${sourceLabel(p.source)}:${joinPath(p.path, name)}`, '结果: 成功', true);
+    renderAll();
+  };
+};
+
+/* ===================== 删除 ===================== */
+$('btnDelete').onclick = () => {
+  const p = state.panels[state.activePane];
+  const names = [...p.sel];
+  if(!names.length){
+    modal(`<div class="modal" style="width:360px">
+      <div class="modal-head">提示</div>
+      <div class="modal-body"><div class="tip">请先在面板中选中要删除的文件或文件夹。</div></div>
+      <div class="modal-foot"><button class="btn primary" onclick="closeModal()">知道了</button></div>
+    </div>`);
+    return;
+  }
+  modal(`
+    <div class="modal" style="width:420px">
+      <div class="modal-head">确认删除 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="tip">位置：${sourceLabel(p.source)}:${p.path}</div>
+        <div class="sel-list">${names.map(n => `<div>🗑 ${n}</div>`).join('')}</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn danger" id="delDo">删除</button>
+      </div>
+    </div>
+  `);
+  $('delDo').onclick = () => {
+    const arr = FS[p.source][p.path] || [];
+    FS[p.source][p.path] = arr.filter(e => !names.includes(e.name));
+    p.sel.clear();
+    closeModal();
+    addLog('删除', names.join(', '), `${sourceLabel(p.source)}:${p.path} · 结果: 成功`, true);
+    renderAll();
+  };
+};
+
+/* ===================== 新开终端 ===================== */
+function openNewTerminal(){
+  const conn = state.servers.filter(s => s.status === 'connected');
+  if(!conn.length) return;
+  modal(`
+    <div class="modal" style="width:360px">
+      <div class="modal-head">新开终端 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row">
+          <label>服务器</label>
+          <div class="checks">
+            ${conn.map((s,i) => `<label><input type="radio" name="newTerm" value="${s.id}" ${i===0?'checked':''}> ${s.name} (${s.host})</label>`).join('')}
+          </div>
+        </div>
+        <div class="row"><label>目录</label><input id="newTermDir" value="/root"></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="newTermDo">打开</button>
+      </div>
+    </div>
+  `);
+  $('newTermDo').onclick = () => {
+    const sid = document.querySelector('input[name=newTerm]:checked').value;
+    const existing = state.termOrder.filter(id => id.startsWith(sid + '-'));
+    const idx = existing.length + 2;
+    const id = sid + '-' + idx;
+    state.terminals[id] = {
+      name: sid + '-' + idx,
+      html: `<div class="term-line"><span class="prompt">[root@${sid} ~]# </span><span class="cursor">_</span></div>`
+    };
+    state.termOrder.push(id);
+    state.activeTerm = id;
+    closeModal();
+    renderTabs(); renderTerm();
+    addLog('新开终端', `${sid}-${idx}`, '复用已有 SSH 连接', true);
+  };
+}
+
+/* ===================== 操作日志 / 底部 ===================== */
+$('btnLog').onclick = () => {
+  state.logOpen = !state.logOpen;
+  $('logPane').classList.toggle('hidden', !state.logOpen);
+  $('btnLog').textContent = state.logOpen ? '操作日志 ●' : '操作日志';
+  if(state.bottomCollapsed){ toggleBottom(); }
+};
+
+$('btnHideBottom').onclick = toggleBottom;
+function toggleBottom(){
+  state.bottomCollapsed = !state.bottomCollapsed;
+  $('bottom').classList.toggle('collapsed', state.bottomCollapsed);
+  $('btnHideBottom').textContent = state.bottomCollapsed ? '⏶ 展开' : '⏷ 隐藏';
+}
+
+/* ===================== 执行脚本 ===================== */
+$('btnScript').onclick = () => {
+  const conn = state.servers.filter(s => s.status === 'connected');
+  modal(`
+    <div class="modal">
+      <div class="modal-head">执行脚本 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="row">
+          <label>目标服务器</label>
+          <div class="checks">
+            ${state.servers.map(s => `
+              <label ${s.status!=='connected'?'style="opacity:.45"':''}>
+                <input type="checkbox" name="tgt" value="${s.id}" ${s.status==='connected'?'checked':''} ${s.status!=='connected'?'disabled':''}>
+                ${s.name} (${s.host}) ${s.status!=='connected'?'· 未连接':''}
+              </label>`).join('')}
+          </div>
+        </div>
+        <div class="row">
+          <label>执行方式</label>
+          <div class="radio-line">
+            <label><input type="radio" name="execMode" value="cmd" checked> 命令</label>
+            <label><input type="radio" name="execMode" value="file"> 脚本文件</label>
+          </div>
+        </div>
+        <div class="row" id="cmdRow"><label>命令</label><input id="scriptCmd" value="df -h"></div>
+        <div class="row hidden" id="fileRow">
+          <label>脚本文件</label>
+          <div class="row-inline">
+            <input id="scriptFile" style="flex:1" placeholder="选择本机脚本文件..." readonly>
+            <button class="btn" id="pickScript">选择...</button>
+          </div>
+        </div>
+        <div class="row">
+          <label>超时</label>
+          <select id="scriptTimeout"><option>10s</option><option>30s</option><option>60s</option></select>
+        </div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn primary" id="scriptDo">执行</button>
+      </div>
+    </div>
+  `);
+
+  document.querySelectorAll('input[name=execMode]').forEach(r => {
+    r.onchange = () => {
+      const isCmd = document.querySelector('input[name=execMode]:checked').value === 'cmd';
+      $('cmdRow').classList.toggle('hidden', !isCmd);
+      $('fileRow').classList.toggle('hidden', isCmd);
+    };
+  });
+
+  $('pickScript').onclick = () => { $('scriptFile').value = '/Users/me/ops/deploy.sh'; };
+
+  $('scriptDo').onclick = () => {
+    const targets = [...document.querySelectorAll('input[name=tgt]:checked')].map(i => i.value);
+    if(!targets.length){ return; }
+    const isCmd = document.querySelector('input[name=execMode]:checked').value === 'cmd';
+    const cmd = isCmd ? ($('scriptCmd').value || 'df -h') : ('bash ' + ($('scriptFile').value || 'script.sh'));
+    closeModal();
+    runScript(targets, cmd);
+  };
+};
+
+function runScript(targets, cmd){
+  const id = '__batch__';
+  if(!state.terminals[id]){
+    state.terminals[id] = {name:'批量执行', html:''};
+    state.termOrder.push(id);
+  }
+  state.activeTerm = id;
+  state.terminals[id].html =
+    `<div class="term-line"><span class="prompt">$ ${cmd} @ ${targets.join('/')}</span></div>` +
+    targets.map(t => `<div class="term-line">⟳ ${t} 执行中...</div>`).join('');
+  if(state.bottomCollapsed) toggleBottom();
+  renderTabs(); renderTerm();
+
+  setTimeout(() => {
+    let html = `<div class="term-line"><span class="prompt">$ ${cmd} @ ${targets.join('/')}</span></div>`;
+    targets.forEach(t => {
+      const used = {master:'50G', 'web-01':'80G', 'db-01':'500G', 'cache-01':'20G'}[t] || '100G';
+      html += `<div class="term-block">
+        <div class="term-block-head"><span class="dot ok"></span> ${t} <span class="ok">成功 0.3s</span></div>
+        <pre>Filesystem      Size  Used Avail Use% Mounted on
+/dev/vda1        ${used}   51G   25G  67% /
+/dev/vdb1       500G  210G  260G  45% /data</pre>
+      </div>`;
+    });
+    html += `<div class="term-line"><span class="prompt">[root@master ~]# </span><span class="cursor">_</span></div>`;
+    state.terminals[id].html = html;
+    renderTabs(); renderTerm();
+    addLog('执行脚本', `${cmd} @ ${targets.join('/')}`, `结果: ${targets.length} 成功 / 0 失败`, true);
+  }, 1300);
+}
+
+/* ===================== 保存布局 ===================== */
+$('btnLayout').onclick = () => {
+  addLog('保存布局', '当前面板与终端布局', '已保存到本地', true);
+};
+
+/* ===================== 注销 ===================== */
+$('btnLogout').onclick = () => {
+  const names = state.servers.filter(s => s.status === 'connected').map(s => s.name).join(' / ');
+  modal(`
+    <div class="modal" style="width:400px">
+      <div class="modal-head">确认注销 <button class="icon-btn" onclick="closeModal()">✕</button></div>
+      <div class="modal-body">
+        <div class="tip">将断开所有服务器连接：${names || '无'}</div>
+        <div class="tip">未完成的传输任务将被取消。</div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" onclick="closeModal()">取消</button>
+        <button class="btn danger" id="logoutDo">注销</button>
+      </div>
+    </div>
+  `);
+  $('logoutDo').onclick = () => {
+    closeModal();
+    state.servers = state.servers.slice(0, 1);
+    state.servers[0].status = 'connected';
+    state.terminals = {master: {name:'master', html:'<div class="term-line"><span class="prompt">[root@master ~]# </span><span class="cursor">_</span></div>'}};
+    state.termOrder = ['master'];
+    state.activeTerm = 'master';
+    state.logs = [];
+    state.queue = [];
+    state.panels = {
+      left: {source:'local', path:'/Users/me', sel:new Set()},
+      right: {source:'master', path:'/root', sel:new Set()}
+    };
+    state.activePane = 'right';
+    state.logOpen = false;
+    $('logPane').classList.add('hidden');
+    $('btnLog').textContent = '操作日志';
+    $('appView').classList.add('hidden');
+    $('loginView').classList.remove('hidden');
+    $('loginMsg').textContent = '';
+  };
+};
+
+/* ===================== 初始化 ===================== */
+renderAll();
+</script>
+</body>
+</html>

@@ -1,0 +1,31 @@
+# Sensitive credentials & local databases
+backend/data/
+*.db
+*.sqlite
+*.sqlite3
+*.key
+
+# Python environments & caches
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Frontend dependencies & build outputs
+frontend/node_modules/
+frontend/dist/
+node_modules/
+
+# Local runtime, doc build & IDE files
+.runtime/
+.doc_build/
+.doc_renders/
+.idea/
+.vscode/
+*.log
+.DS_Store
+Thumbs.db

@@ -1,0 +1,155 @@
+## 四、API 契约
+
+### 统一约定
+
+```text
+响应包：{ code: 0, message: "ok", data: {...} }   code!=0 为业务错误
+鉴权：登录后返回 sessionId，后续 Header: Authorization: Bearer <sessionId>
+      页面刷新时前端从 sessionStorage 恢复当前标签页的 sessionId；
+      遇到 1002 必须清除并回登录页。密码/私钥仍不得保存在前端。
+路径：一律绝对路径，服务端归一化（去重斜杠、去末尾斜杠、拒绝 ..）
+凭据：密码/私钥只传给后端，后端托管，前端不落盘、不回显
+连接复用：前端只传 serverId；同一 serverId 的后端复用同一条 SSH 连接
+          终端用 sessionId 区分逻辑会话（多 Tab 共享连接，各自 session）
+服务器唯一性：host（忽略大小写）+ port + user 唯一；重复添加返回 2004
+固定配置：saveAsFixed=true 时写入持久配置，登录主服务器后自动连接；
+          false 时仅在当前登录会话中存在，注销后不保留
+异步：传输、批量执行均返回任务 id，前端用 SSE 订阅，断线用 GET 补拉
+时间：ISO8601；日志按 since 增量拉取
+```
+
+### 接口清单
+
+```text
+POST   /api/login                    登录
+POST   /api/logout                   注销
+GET    /api/servers                  服务器列表
+POST   /api/servers                  添加服务器
+POST   /api/servers/test             测试连接（未落库）
+POST   /api/servers/{id}/reconnect   重连
+POST   /api/servers/refresh          刷新全部状态
+DELETE /api/servers/{id}             删除服务器
+GET    /api/fs/list                  列目录
+POST   /api/fs/mkdir                 新建目录
+POST   /api/fs/delete                删除
+POST   /api/transfer                 创建传输任务
+GET    /api/transfer/{taskId}        查任务
+POST   /api/transfer/{taskId}/pause  暂停
+POST   /api/transfer/{taskId}/resume 继续
+POST   /api/transfer/{taskId}/cancel 取消
+GET    /api/transfer/stream          传输进度 SSE（可按 taskId 过滤）
+POST   /api/exec/batch               创建批量执行
+GET    /api/exec/batch/{batchId}     查批次
+POST   /api/exec/batch/{batchId}/cancel 取消
+GET    /api/exec/batch/{batchId}/stream 批量执行 SSE
+GET    /api/logs                     日志增量
+GET    /api/logs/stream              日志 SSE
+WS     /ws/terminal                  终端（serverId,sessionId,cwd,cols,rows）
+PUT    /api/layout                   保存布局（可选）
+```
+
+### 关键接口字段
+
+```text
+POST /api/login
+req  { name?, host, port, user, authType:"password"|"key", password?, privateKey? }
+resp { sessionId, server:{ id, name, host, port, user, status:"connected" } }
+说明：name 为主服务器显示名称，缺省为“主服务器”。
+
+POST /api/servers
+req  { name, host, port, user, authMode:"reuse"|"own", password?, privateKey?, note?, saveAsFixed:false }
+resp { server:{ id, name, host, port, user, status:"connected", isFixed:false } }
+
+固定配置持久化在服务端 SQLite；独立密码/私钥加密保存，接口不回显。
+登录主服务器成功后读取所有固定配置，先返回 connecting，再后台并行连接。
+临时服务器不写入固定配置库，也不会参与后续自动连接。
+
+GET /api/fs/list?source=local|{serverId}&path=/abs
+resp { path, entries:[ { name, type:"file"|"dir", size, mtime, mode } ] }
+
+POST /api/fs/mkdir
+req  { source, path, name }
+resp { path }
+
+POST /api/fs/delete
+req  { source, path, names:[], recursive:false }
+resp { deleted:[] , failed:[] }
+
+POST /api/transfer
+req  {
+  type:"upload"|"download"|"server_copy",
+  from:{ source, path?, paths?:[], files?:[] },   // upload 用 files（本机）
+  to:  { source, path, dir? },                    // download 的 to 是本机目录
+  overwrite:false
+}
+resp { taskId }
+
+GET /api/transfer/{taskId}
+resp { taskId, type, status, progress, totalBytes, doneBytes, speed,
+       items:[ { name, status, error? } ], startedAt, finishedAt? }
+
+POST /api/exec/batch
+req  {
+  targets:[{ serverId, terminalId }],
+  mode:"cmd"|"script",
+  cmd?,
+  scripts?:[{ name, content }],
+  timeoutSec
+}
+resp { batchId }
+
+GET /api/exec/batch/{batchId}
+resp { batchId, status, startedAt, finishedAt?,
+       results:[ {
+         serverId, terminalId, status, exitCode?, error?,
+         scripts:[ { index, name, status, exitCode?, startedAt?, finishedAt? } ]
+       } ] }
+
+说明：targets 中的 terminalId 必须先通过 WS /ws/terminal 建立。
+      脚本输出直接进入对应服务器终端；用户输入也发送到同一终端。
+      scripts 数组顺序即每台服务器上的执行顺序。
+
+WS /ws/terminal
+query { serverId, sessionId?, cwd, cols, rows }
+msg   client→server { type:"input", data } | { type:"resize", cols, rows }
+msg   server→client { type:"output", data } | { type:"exit", code } | { type:"error", code }
+```
+
+### 错误码表
+
+```text
+code   含义                     前端处理
+──────────────────────────────────────────────────────────────
+1001   认证失败                 登录页/弹窗内回显
+1002   会话过期                 强制回登录页
+2001   连接超时                 服务器标红，可重试
+2002   连接被拒绝               同上
+2003   目标服务器未连接         上传/下载/执行前拦截提示
+2004   服务器已存在             添加弹窗内提示，不建立新连接
+3001   路径不存在               面板错误条，保留路径
+3002   路径非法（../ 越界）     拒绝并提示
+3003   权限不足                 面板错误条
+3004   目录非空且未递归         删除弹窗内提示勾选递归
+4001   任务已取消               队列标取消
+4002   任务超时                 队列/执行块标超时
+5001   服务器内部错误           通用错误条 + 写日志
+5002   服务繁忙                 提示稍后重试
+```
+
+---
+
+## 五、关键约定（前后端最容易扯皮的点，必须先写死）
+
+```text
+1. 凭据：前端只传 authMode 与本次输入；后端托管，任何接口不返回密码/私钥
+2. 连接复用：前端只认 serverId；后端维护连接池，同 serverId 复用一条 SSH
+             终端多 Tab 用 sessionId 区分，共享连接
+3. 默认值归属：上传/下载默认值由前端算（激活面板+选中项），弹窗可改
+               “从面板取”仅当某面板正显示该服务器时可用
+4. 异步：传输/批量执行必须任务化 + SSE；断线用 GET 补拉，不丢进度
+5. 路径：一律绝对路径，服务端归一化并拒绝越界
+6. 错误：所有失败必须带 code，前端按错误码表映射文案，不解析 message
+7. 日志：所有写操作（上传/下载/复制/删除/新建/执行/连接）由后端统一写日志
+        前端只负责展示，不自己拼日志
+8. 超时：传输与批量执行超时在后端判定，前端只显示结果
+```
