@@ -1,3 +1,4 @@
+from dataclasses import dataclass
 import shlex
 
 from app.services.direct_rsync import DIRECT_IDENTITY_FILE
@@ -6,7 +7,14 @@ from app.services.remote_commands import (
     SSHRemoteCommandRunner,
 )
 from app.services.sessions import AuthSession
-from app.services.transfer_routes import DirectTransferReadiness
+
+
+@dataclass(frozen=True)
+class DirectTransferReadiness:
+    source_has_rsync: bool
+    target_has_rsync: bool
+    source_can_reach_target: bool
+    credentials_ready: bool
 
 
 CHECK_RSYNC_COMMAND = "command -v rsync >/dev/null 2>&1"

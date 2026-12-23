@@ -14,8 +14,9 @@ OpsDeck；下载时也由浏览器凭一次性票据直接从目标服务器读�
 - 目标服务器有 `python3`，上传端本身没有第三方 Python 依赖。
 - 浏览器能通过可信 HTTPS 访问上传端。证书域名必须与 `publicUrl`
   一致；不能用会出现在浏览器中的自签名证书。
-- 上传端已升级到带 `downloadsSupported` 的版本；目录和多个文件先
-  在目标服务器打包为 `.tar.gz`，再直接下载。
+- 上传端已升级到同时具备 `downloadsSupported` 与
+  `resumableDownloadsSupported` 的版本；目录和多个文件先在目标服务器
+  的私有状态目录 `stateDir/downloads/` 打包为 `.tar.gz`，再直接下载。
 - 建议由目标服务器上的普通 SSH 账户安装和运行。不要为了安装方便
   使用 root。
 - 该账户必须能写目标目录。需要写入其他账户的目录时，应由管理员
@@ -79,7 +80,9 @@ bash install-upload-agent.sh \
 参考 [opsdeck-upload-agent.nginx.conf](opsdeck-upload-agent.nginx.conf)。
 反向代理必须将请求直接流式转给上传端，关闭 `proxy_request_buffering`；
 否则代理会先接收整份请求再转发，增加一次磁盘写入并破坏速度收益。
-代理只开放 `/v1/parts`（上传）和 `/v1/download`（下载）。
+代理只开放 `/v1/parts`（上传）、`POST /v1/download/session`（票据换
+会话）和 `/v1/download/*`（下载）。下载响应必须流式转发，不能缓存
+到临时文件后再返回。
 
 ## 自动启用
 
@@ -124,6 +127,28 @@ HTTPS 时，自动配置不会伪造证书，也不会把已有的 HTTPS 直传�
 `checkpointBytes` 和 `retentionSeconds` 可调整。分片默认 16 MiB；
 凭证到达请求开始处即完成授权检查，慢速传输不会因为凭证时钟到期
 而被截断，真正卡死的读取连接由空闲超时关闭。
-- 直传下载票据只放在 `Authorization: OpsDeck-Download ...` 请求头，
-  不出现在 URL。票据使用一次即失效；服务器临时压缩包在完整发送
-  后删除。单文件直接读取原文件，不会为下载复制到 OpsDeck。
+- 直传下载的一次性票据只放在表单请求体中提交到
+  `POST /v1/download/session`，不出现在 URL 或访问日志。目标端将票据
+  消费一次，换成路径受限的 `HttpOnly; SameSite=Lax` Cookie，303
+  跳转到 `GET /v1/download/{downloadId}`。
+- 下载管理器直接接收响应流，不在 OpsDeck 页面中拼接整文件内存或
+  Blob。下载地址支持单段 `Range`、`206`、`416`、`If-Range` 和 ETag；
+  Cookie 会话在有效请求上滑动续期，中断后由浏览器从已有字节继续。
+- 下载会话绑定文件大小与修改时间。源文件在准备后发生变化时返回
+  `409/source_changed`，避免把修改前后的内容拼成损坏文件。只有完整
+  文件响应写完才立即删除目标端临时压缩包；仅下载到 EOF 的一个尾段
+  不会误删压缩包，剩余归档按保留期清理。后端在打包后、登记下载前
+  异常退出留下的未引用归档，也会在超过保留期后按文件名清理。
+- 下载发送循环按文件偏移高水位记录 `sentBytes`，并约每 0.25 秒写入
+  SQLite，供 OpsDeck 页面显示百分比、平均速度、已耗时与剩余时间。
+  控制命令 `get_download` 返回 `ready/transferring/success/cancelled/
+  expired` 状态；`cancel_download` 会写 `cancelled_at`、撤销下载 Cookie
+  会话并使发送循环在下一个检查点退出。目录或多文件打包生成的临时归档
+  在取消后立即删除；直接下载的单文件源不会被删除。
+- 页面“停止下载”通过 OpsDeck 后端下发目标端取消命令。浏览器下载管理器
+  自身的取消按钮属于浏览器本地行为，不会向页面脚本发出事件；此时期望
+  停止任务时应使用 OpsDeck 的“停止下载”按钮。终态下载记录按
+  `retentionSeconds` 保留，供页面完成最后一次进度查询。
+- `downloadSessionSeconds` 可调整下载 Cookie/服务端会话时长，默认
+  24 小时；`stateDir` 必须可写，下载打包文件位于其下的 `downloads/`，
+  不会写入 `/tmp`。

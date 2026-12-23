@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import (
     APIRouter,
@@ -17,7 +17,9 @@ from app.core.auth import require_session
 from app.core.errors import ApiError, ErrorCode
 from app.schemas import (
     ApiResponse,
+    DirectDownloadActionReq,
     DirectDownloadGrant,
+    DirectDownloadStatus,
     DirectUploadActionReq,
     DirectUploadControlResp,
     DirectUploadGrant as DirectUploadGrantSchema,
@@ -44,7 +46,6 @@ router = APIRouter(prefix="/api/transfer", tags=["传输"])
 
 @router.post("", response_model=ApiResponse[TransferCreateResp])
 def create_transfer(
-    background_tasks: BackgroundTasks,
     req: TransferReq,
     session: Annotated[AuthSession, Depends(require_session)],
 ) -> ApiResponse[TransferCreateResp]:
@@ -53,11 +54,7 @@ def create_transfer(
         session,
         req,
     )
-    background_tasks.add_task(
-        transfer_service.run_transfer,
-        session,
-        job,
-    )
+    transfer_service.submit_transfer(session, job)
     return ApiResponse[TransferCreateResp](
         data=TransferCreateResp(task_id=job.task_id)
     )
@@ -295,7 +292,6 @@ def cancel_upload(
 def download_files(
     req: DownloadReq,
     session: Annotated[AuthSession, Depends(require_session)],
-    background_tasks: BackgroundTasks,
 ) -> FileResponse:
     raise ApiError(
         ErrorCode.INTERNAL_ERROR,
@@ -326,6 +322,55 @@ def init_download(
             expires_at=grant.expires_at,
             download_id=grant.download_id,
         )
+    )
+
+
+def _download_status_response(progress: Any) -> DirectDownloadStatus:
+    return DirectDownloadStatus(
+        download_id=progress.download_id,
+        filename=progress.filename,
+        status=progress.status,
+        done_bytes=progress.done_bytes,
+        total_bytes=progress.total_bytes,
+        expires_at=progress.expires_at,
+    )
+
+
+@router.get(
+    "/download/{download_id}",
+    response_model=ApiResponse[DirectDownloadStatus],
+)
+def get_download_status(
+    download_id: str,
+    source: Annotated[str, Query(min_length=1)],
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> ApiResponse[DirectDownloadStatus]:
+    progress = direct_download_service.get_status(
+        session,
+        source,
+        download_id,
+    )
+    return ApiResponse[DirectDownloadStatus](
+        data=_download_status_response(progress)
+    )
+
+
+@router.post(
+    "/download/{download_id}/cancel",
+    response_model=ApiResponse[DirectDownloadStatus],
+)
+def cancel_download(
+    download_id: str,
+    req: DirectDownloadActionReq,
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> ApiResponse[DirectDownloadStatus]:
+    progress = direct_download_service.cancel(
+        session,
+        req.source,
+        download_id,
+    )
+    return ApiResponse[DirectDownloadStatus](
+        data=_download_status_response(progress)
     )
 
 

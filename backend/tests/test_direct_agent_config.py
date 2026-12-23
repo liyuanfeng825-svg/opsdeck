@@ -115,6 +115,10 @@ class AgentRunner:
                         "insecureHttp": config["allowInsecureHttp"],
                         "batchUploadsSupported": True,
                         "downloadsSupported": True,
+                        "resumableDownloadsSupported": True,
+                        "downloadProgressSupported": True,
+                        "downloadCancellationSupported": True,
+                        "downloadStagingDirectory": "/state/downloads",
                     }
                 ),
             )

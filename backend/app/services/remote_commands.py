@@ -1,5 +1,7 @@
+import re
+import shlex
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 import paramiko
 
@@ -62,3 +64,33 @@ class SSHRemoteCommandRunner:
             stdout=output.decode("utf-8", errors="replace"),
             stderr=error.decode("utf-8", errors="replace"),
         )
+
+
+def wrap_setsid_with_pid(command: str, pid_prefix: str) -> str:
+    """Wrap a shell command in setsid and print its process group PID first."""
+    wrapper = f"printf '{pid_prefix} %s\\n' $$; exec {command}"
+    return shlex.join(("setsid", "sh", "-c", wrapper))
+
+
+def extract_remote_pid(data: bytes, pid_prefix: str) -> int | None:
+    match = re.search(rf"{re.escape(pid_prefix)} ([0-9]+)".encode(), data)
+    return int(match.group(1)) if match is not None else None
+
+
+def terminate_remote_process_group(connection: Any, pid: int) -> None:
+    """Send TERM then KILL to a remote setsid process group."""
+    try:
+        command = shlex.join(
+            (
+                "sh",
+                "-c",
+                f"kill -TERM -- -{pid} 2>/dev/null || exit 0; "
+                "sleep 0.3; "
+                f"kill -KILL -- -{pid} 2>/dev/null || true",
+            )
+        )
+        _, stdout, _ = connection.exec_command(command)
+        stdout.channel.recv_exit_status()
+        stdout.channel.close()
+    except Exception:
+        pass

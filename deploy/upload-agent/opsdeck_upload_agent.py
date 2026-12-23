@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+from http.cookies import SimpleCookie
 import json
 import os
 import secrets
@@ -26,11 +27,14 @@ from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path, PurePosixPath
 from typing import Any, Iterator
-from urllib.parse import quote
+from urllib.parse import parse_qs, quote
 
 
 PROTOCOL = 1
 BUFFER_BYTES = 1024 * 1024
+DOWNLOAD_CANCEL_CHECK_BYTES = 4 * BUFFER_BYTES
+DOWNLOAD_CANCEL_CHECK_SECONDS = 0.5
+DOWNLOAD_PROGRESS_INTERVAL_SECONDS = 0.25
 DEFAULT_CONFIG = Path.home() / ".config" / "opsdeck-upload-agent" / "config.json"
 
 
@@ -84,14 +88,26 @@ class Config:
         self.retention_seconds = max(
             60, int(raw.get("retentionSeconds", 24 * 3600))
         )
+        self.download_session_seconds = max(
+            300,
+            int(raw.get("downloadSessionSeconds", 24 * 3600)),
+        )
         self.socket_timeout_seconds = max(
             15, int(raw.get("socketTimeoutSeconds", 300))
         )
         state_dir = Path(
-            os.path.expanduser(str(raw.get("stateDir", "~/.local/share/opsdeck-upload-agent")))
-        )
+            os.path.expanduser(
+                str(
+                    raw.get(
+                        "stateDir",
+                        "~/.local/share/opsdeck-upload-agent",
+                    )
+                )
+            )
+        ).resolve(strict=False)
         self.db_path = state_dir / "state.sqlite3"
         self.state_dir = state_dir
+        self.download_staging_dir = state_dir / "downloads"
 
         secure_url = self.public_url.startswith("https://")
         insecure_url = self.public_url.startswith("http://")
@@ -128,6 +144,11 @@ class State:
     def __init__(self, config: Config) -> None:
         self.config = config
         config.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        config.download_staging_dir.mkdir(
+            parents=True,
+            exist_ok=True,
+            mode=0o700,
+        )
         self.initialize()
 
     def connect(self) -> sqlite3.Connection:
@@ -223,11 +244,16 @@ class State:
                     filename TEXT NOT NULL,
                     source_path TEXT NOT NULL,
                     size INTEGER NOT NULL,
+                    source_mtime_ns INTEGER NOT NULL DEFAULT 0,
                     delete_after INTEGER NOT NULL,
                     created_at REAL NOT NULL,
                     expires_at REAL NOT NULL,
                     used_at REAL,
-                    completed_at REAL
+                    session_digest TEXT,
+                    session_expires_at REAL,
+                    completed_at REAL,
+                    cancelled_at REAL,
+                    sent_bytes INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE TABLE IF NOT EXISTS download_tickets (
                     digest TEXT PRIMARY KEY,
@@ -246,6 +272,35 @@ class State:
                 db.execute(
                     "ALTER TABLE uploads "
                     "ADD COLUMN batch_uploads INTEGER NOT NULL DEFAULT 0"
+                )
+            download_columns = {
+                row["name"]
+                for row in db.execute(
+                    "PRAGMA table_info(downloads)"
+                ).fetchall()
+            }
+            if "session_digest" not in download_columns:
+                db.execute(
+                    "ALTER TABLE downloads ADD COLUMN session_digest TEXT"
+                )
+            if "session_expires_at" not in download_columns:
+                db.execute(
+                    "ALTER TABLE downloads "
+                    "ADD COLUMN session_expires_at REAL"
+                )
+            if "source_mtime_ns" not in download_columns:
+                db.execute(
+                    "ALTER TABLE downloads "
+                    "ADD COLUMN source_mtime_ns INTEGER NOT NULL DEFAULT 0"
+                )
+            if "cancelled_at" not in download_columns:
+                db.execute(
+                    "ALTER TABLE downloads ADD COLUMN cancelled_at REAL"
+                )
+            if "sent_bytes" not in download_columns:
+                db.execute(
+                    "ALTER TABLE downloads "
+                    "ADD COLUMN sent_bytes INTEGER NOT NULL DEFAULT 0"
                 )
         finally:
             db.close()
@@ -300,8 +355,10 @@ class State:
         rows = db.execute(
             "SELECT id, source_path, delete_after FROM downloads "
             "WHERE (completed_at IS NOT NULL AND completed_at < ?) "
-            "OR (completed_at IS NULL AND expires_at < ?)",
-            (cutoff, cutoff),
+            "OR (cancelled_at IS NOT NULL AND cancelled_at < ?) "
+            "OR (completed_at IS NULL AND cancelled_at IS NULL AND "
+            "COALESCE(session_expires_at, expires_at) < ?)",
+            (cutoff, cutoff, cutoff),
         ).fetchall()
         for row in rows:
             if row["delete_after"]:
@@ -311,6 +368,22 @@ class State:
                     continue
             with _transaction(db):
                 db.execute("DELETE FROM downloads WHERE id=?", (row["id"],))
+        referenced = {
+            str(Path(row["source_path"]))
+            for row in db.execute(
+                "SELECT source_path FROM downloads"
+            ).fetchall()
+        }
+        for candidate in self.config.download_staging_dir.glob(
+            "opsdeck-download-*.tar.gz"
+        ):
+            if str(candidate) in referenced:
+                continue
+            try:
+                if candidate.stat().st_mtime < cutoff:
+                    candidate.unlink(missing_ok=True)
+            except OSError:
+                continue
 
     def create_download(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_path = str(payload.get("sourcePath", ""))
@@ -348,13 +421,16 @@ class State:
             self._cleanup(db)
             with _transaction(db):
                 db.execute(
-                    "INSERT INTO downloads(id,filename,source_path,size,delete_after,created_at,expires_at) "
-                    "VALUES(?,?,?,?,?,?,?)",
+                    "INSERT INTO downloads("
+                    "id,filename,source_path,size,source_mtime_ns,"
+                    "delete_after,created_at,expires_at"
+                    ") VALUES(?,?,?,?,?,?,?,?)",
                     (
                         download_id,
                         filename,
                         str(resolved),
                         int(stat.st_size),
+                        int(stat.st_mtime_ns),
                         int(delete_after),
                         now,
                         expires_at,
@@ -375,36 +451,201 @@ class State:
                 "filename": filename,
                 "size": int(stat.st_size),
                 "expiresAt": expires_at,
+                "sessionSeconds": self.config.download_session_seconds,
             }
         finally:
             db.close()
 
-    def consume_download(self, value: str) -> dict[str, Any]:
+    def exchange_download(
+        self,
+        value: str,
+        download_id: str,
+    ) -> dict[str, Any]:
+        """Trade the one-time form ticket for a resumable cookie session."""
+
         now = time.time()
         digest = hashlib.sha256(value.encode()).hexdigest()
+        session_value = secrets.token_urlsafe(32)
+        session_digest = hashlib.sha256(session_value.encode()).hexdigest()
         db = self.connect()
         try:
             with _transaction(db):
                 row = db.execute(
-                    "SELECT d.* FROM download_tickets t JOIN downloads d ON d.id=t.download_id "
-                    "WHERE t.digest=? AND t.used_at IS NULL AND t.expires_at>?",
-                    (digest, now),
+                    "SELECT d.* FROM download_tickets t "
+                    "JOIN downloads d ON d.id=t.download_id "
+                    "WHERE t.digest=? AND t.download_id=? "
+                    "AND t.used_at IS NULL AND t.expires_at>? "
+                    "AND d.cancelled_at IS NULL",
+                    (digest, download_id, now),
                 ).fetchone()
                 if row is None:
                     raise AgentError("下载凭证已失效，请重新准备下载", "ticket_invalid")
                 changed = db.execute(
-                    "UPDATE download_tickets SET used_at=? WHERE digest=? AND used_at IS NULL",
+                    "UPDATE download_tickets SET used_at=? "
+                    "WHERE digest=? AND used_at IS NULL",
                     (now, digest),
                 ).rowcount
                 if changed != 1:
                     raise AgentError("下载凭证已使用", "ticket_invalid")
                 db.execute(
-                    "UPDATE downloads SET used_at=? WHERE id=?",
-                    (now, row["id"]),
+                    "UPDATE downloads SET used_at=?,session_digest=?,"
+                    "session_expires_at=? WHERE id=?",
+                    (
+                        now,
+                        session_digest,
+                        now + self.config.download_session_seconds,
+                        row["id"],
+                    ),
                 )
-                return dict(row)
+                result = dict(row)
+                result["session_value"] = session_value
+                result["session_expires_at"] = (
+                    now + self.config.download_session_seconds
+                )
+                return result
         finally:
             db.close()
+
+    def authorize_download(
+        self,
+        download_id: str,
+        session_value: str,
+    ) -> dict[str, Any]:
+        now = time.time()
+        renewed_until = (
+            now + self.config.download_session_seconds
+        )
+        digest = hashlib.sha256(session_value.encode()).hexdigest()
+        db = self.connect()
+        try:
+            with _transaction(db):
+                row = db.execute(
+                    "SELECT * FROM downloads WHERE id=? "
+                    "AND session_digest=? AND session_expires_at>? "
+                    "AND cancelled_at IS NULL",
+                    (download_id, digest, now),
+                ).fetchone()
+                if row is None:
+                    raise AgentError(
+                        "下载会话已失效，请重新开始下载",
+                        "ticket_invalid",
+                    )
+                db.execute(
+                    "UPDATE downloads SET session_expires_at=? "
+                    "WHERE id=?",
+                    (renewed_until, download_id),
+                )
+                result = dict(row)
+                result["session_expires_at"] = renewed_until
+                return result
+        finally:
+            db.close()
+
+    def download_status(self, download_id: str) -> dict[str, Any]:
+        if not download_id or len(download_id) > 160:
+            raise AgentError("下载任务不存在", "download_not_found")
+        now = time.time()
+        db = self.connect()
+        try:
+            row = db.execute(
+                "SELECT * FROM downloads WHERE id=?",
+                (download_id,),
+            ).fetchone()
+        finally:
+            db.close()
+        if row is None:
+            raise AgentError("下载任务不存在", "download_not_found")
+
+        size = max(0, int(row["size"]))
+        done_bytes = min(
+            size,
+            max(0, int(row["sent_bytes"] or 0)),
+        )
+        expires_at = float(row["expires_at"])
+        if row["used_at"] is not None:
+            session_expires_at = row["session_expires_at"]
+            if session_expires_at is not None:
+                expires_at = float(session_expires_at)
+        if row["completed_at"] is not None:
+            status = "success"
+            done_bytes = size
+        elif row["cancelled_at"] is not None:
+            status = "cancelled"
+        elif now > expires_at:
+            status = "expired"
+        elif row["used_at"] is not None:
+            status = "transferring"
+        else:
+            status = "ready"
+        return {
+            "ok": True,
+            "downloadId": download_id,
+            "filename": str(row["filename"]),
+            "status": status,
+            "doneBytes": done_bytes,
+            "totalBytes": size,
+            "expiresAt": expires_at,
+        }
+
+    def download_cancelled(self, download_id: str) -> bool:
+        db = self.connect()
+        try:
+            row = db.execute(
+                "SELECT cancelled_at FROM downloads WHERE id=?",
+                (download_id,),
+            ).fetchone()
+        finally:
+            db.close()
+        return row is not None and row["cancelled_at"] is not None
+
+    def record_download_progress(
+        self,
+        download_id: str,
+        sent_bytes: int,
+    ) -> None:
+        db = self.connect()
+        try:
+            with _transaction(db):
+                db.execute(
+                    "UPDATE downloads SET sent_bytes=MAX(sent_bytes, ?),"
+                    "session_expires_at=MAX("
+                    "COALESCE(session_expires_at, 0), ?) "
+                    "WHERE id=? AND completed_at IS NULL",
+                    (
+                        max(0, int(sent_bytes)),
+                        time.time() + self.config.download_session_seconds,
+                        download_id,
+                    ),
+                )
+        finally:
+            db.close()
+
+    def cancel_download(self, download_id: str) -> dict[str, Any]:
+        now = time.time()
+        db = self.connect()
+        try:
+            row = db.execute(
+                "SELECT source_path,delete_after,completed_at "
+                "FROM downloads WHERE id=?",
+                (download_id,),
+            ).fetchone()
+            if row is None:
+                raise AgentError("下载任务不存在", "download_not_found")
+            with _transaction(db):
+                db.execute(
+                    "UPDATE downloads SET cancelled_at=COALESCE(cancelled_at, ?),"
+                    "session_digest=NULL,session_expires_at=0 "
+                    "WHERE id=? AND completed_at IS NULL",
+                    (now, download_id),
+                )
+            if row["delete_after"]:
+                try:
+                    Path(row["source_path"]).unlink(missing_ok=True)
+                except OSError:
+                    pass
+        finally:
+            db.close()
+        return self.download_status(download_id)
 
     def finish_download(
         self,
@@ -415,7 +656,8 @@ class State:
         db = self.connect()
         try:
             row = db.execute(
-                "SELECT source_path,delete_after FROM downloads WHERE id=?",
+                "SELECT source_path,delete_after,cancelled_at "
+                "FROM downloads WHERE id=?",
                 (download_id,),
             ).fetchone()
             if row is None:
@@ -423,11 +665,14 @@ class State:
             if completed:
                 with _transaction(db):
                     db.execute(
-                        "UPDATE downloads SET completed_at=? WHERE id=?",
+                        "UPDATE downloads SET completed_at=?,sent_bytes=size "
+                        "WHERE id=?",
                         (time.time(), download_id),
                     )
-                if row["delete_after"]:
-                    Path(row["source_path"]).unlink(missing_ok=True)
+            if row["delete_after"] and (
+                completed or row["cancelled_at"] is not None
+            ):
+                Path(row["source_path"]).unlink(missing_ok=True)
         except OSError:
             return
         finally:
@@ -1199,9 +1444,99 @@ class UploadHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def do_GET(self) -> None:
+    @staticmethod
+    def _download_cookie_name(download_id: str) -> str:
+        return f"opsdeck_download_{download_id}"
+
+    def _download_session_value(self, download_id: str) -> str | None:
+        raw = self.headers.get("Cookie")
+        if not raw:
+            return None
+        cookies = SimpleCookie()
+        try:
+            cookies.load(raw)
+        except Exception:
+            return None
+        morsel = cookies.get(self._download_cookie_name(download_id))
+        return morsel.value if morsel is not None else None
+
+    def _download_cookie_header(
+        self,
+        download_id: str,
+        session_value: str,
+    ) -> str:
+        parts = [
+            f"{self._download_cookie_name(download_id)}={session_value}",
+            f"Path=/v1/download/{download_id}",
+            "HttpOnly",
+            "SameSite=Lax",
+            (
+                "Max-Age="
+                f"{self.agent.config.download_session_seconds}"
+            ),
+        ]
+        if self.agent.config.public_url.startswith("https://"):
+            parts.append("Secure")
+        return "; ".join(parts)
+
+    @staticmethod
+    def _byte_range(
+        header: str | None,
+        size: int,
+    ) -> tuple[int, int] | None:
+        if not header:
+            return None
+        unit, separator, value = header.partition("=")
+        if (
+            unit.strip().lower() != "bytes"
+            or not separator
+            or "," in value
+        ):
+            raise ValueError("只支持单个 bytes 范围")
+        first, dash, last = value.strip().partition("-")
+        if not dash:
+            raise ValueError("范围格式无效")
+        try:
+            if not first:
+                suffix = int(last)
+                if suffix <= 0 or size <= 0:
+                    raise ValueError("范围无效")
+                start = max(0, size - suffix)
+                end = size - 1
+            else:
+                start = int(first)
+                end = int(last) if last else size - 1
+        except ValueError:
+            raise ValueError("范围格式无效") from None
+        if start < 0 or end < start or start >= size:
+            raise ValueError("范围超出文件大小")
+        return start, min(end, size - 1)
+
+    def _download_error(
+        self,
+        status: int,
+        code: str,
+        message: str,
+        *,
+        content_range: str | None = None,
+    ) -> None:
+        body = json.dumps(
+            {"ok": False, "code": code, "message": message},
+            separators=(",", ":"),
+        ).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if content_range is not None:
+            self.send_header("Content-Range", content_range)
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(body)
+
+    def do_POST(self) -> None:
         path = self.path.split("?", 1)[0]
-        if path != "/v1/download":
+        if path != "/v1/download/session":
             self._error(404, "not_found", "接口不存在")
             return
         origin = self.headers.get("Origin")
@@ -1212,43 +1547,174 @@ class UploadHandler(BaseHTTPRequestHandler):
         ):
             self._error(403, "origin_denied", "请求来源不在允许列表中")
             return
-        authorization = self.headers.get("Authorization", "")
-        scheme, _, value = authorization.partition(" ")
-        if scheme != "OpsDeck-Download" or not value:
-            self._error(401, "ticket_invalid", "缺少下载凭证")
+        try:
+            content_length = int(self.headers.get("Content-Length", ""))
+        except ValueError:
+            content_length = -1
+        if content_length <= 0 or content_length > 16 * 1024:
+            self._error(400, "request_invalid", "下载表单无效")
             return
         try:
-            download = self.agent.state.consume_download(value)
-            source = Path(download["source_path"])
-            current_size = source.stat().st_size
-            if current_size != int(download["size"]):
-                raise AgentError(
-                    "下载源文件在准备后发生了变化",
-                    "source_changed",
-                )
+            fields = parse_qs(
+                self.rfile.read(content_length).decode("utf-8"),
+                keep_blank_values=True,
+                max_num_fields=4,
+            )
+            ticket = (fields.get("ticket") or [""])[0]
+            download_id = (fields.get("downloadId") or [""])[0]
+            if not ticket or not download_id:
+                raise ValueError
+            download = self.agent.state.exchange_download(
+                ticket,
+                download_id,
+            )
         except AgentError as exc:
             self._error(401, exc.code, exc.message)
             return
-        except OSError:
-            self._error(404, "not_found", "下载源文件不存在")
+        except (UnicodeDecodeError, ValueError):
+            self._error(400, "request_invalid", "下载表单无效")
             return
 
+        self.send_response(303)
+        self.send_header(
+            "Set-Cookie",
+            self._download_cookie_header(
+                download_id,
+                str(download["session_value"]),
+            ),
+        )
+        self.send_header(
+            "Location",
+            f"/v1/download/{quote(download_id, safe='')}",
+        )
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def do_HEAD(self) -> None:
+        self.do_GET()
+
+    def do_GET(self) -> None:
+        path = self.path.split("?", 1)[0]
+        prefix = "/v1/download/"
+        if not path.startswith(prefix) or len(path) == len(prefix):
+            self._error(404, "not_found", "接口不存在")
+            return
+        download_id = path[len(prefix):]
+        if "/" in download_id:
+            self._error(404, "not_found", "接口不存在")
+            return
+        origin = self.headers.get("Origin")
+        normalized_origin = origin.rstrip("/") if origin is not None else None
+        if (
+            normalized_origin is not None
+            and normalized_origin not in self.agent.config.allowed_origins
+        ):
+            self._error(403, "origin_denied", "请求来源不在允许列表中")
+            return
+        session_value = self._download_session_value(download_id)
+        if not session_value:
+            self._download_error(
+                401,
+                "ticket_invalid",
+                "缺少下载会话",
+            )
+            return
+        try:
+            download = self.agent.state.authorize_download(
+                download_id,
+                session_value,
+            )
+        except AgentError as exc:
+            self._download_error(401, exc.code, exc.message)
+            return
+        source = Path(download["source_path"])
+        try:
+            source_stat = source.stat()
+        except OSError:
+            self._download_error(404, "not_found", "下载源文件不存在")
+            return
+        current_size = int(source_stat.st_size)
+        expected_mtime_ns = int(
+            download["source_mtime_ns"] or 0
+        )
+        if (
+            current_size != int(download["size"])
+            or (
+                expected_mtime_ns
+                and int(source_stat.st_mtime_ns) != expected_mtime_ns
+            )
+        ):
+            self._download_error(
+                409,
+                "source_changed",
+                "下载源文件在准备后发生了变化，请重新开始下载",
+            )
+            return
+
+        etag = '"' + hashlib.sha256(
+            (
+                f"{download_id}:{current_size}:"
+                f"{source_stat.st_mtime_ns}:"
+                f"{download['filename']}"
+            ).encode("utf-8")
+        ).hexdigest()[:32] + '"'
+        range_header = self.headers.get("Range")
+        if_range = self.headers.get("If-Range")
+        if if_range is not None and if_range != etag:
+            range_header = None
+        try:
+            byte_range = self._byte_range(range_header, current_size)
+        except ValueError as exc:
+            self._download_error(
+                416,
+                "range_invalid",
+                str(exc),
+                content_range=f"bytes */{current_size}",
+            )
+            return
+
+        if byte_range is None:
+            start = 0
+            end = current_size - 1
+            status = 200
+        else:
+            start, end = byte_range
+            status = 206
+        length = max(0, end - start + 1)
         filename = str(download["filename"])
         ascii_name = "".join(
-            char if 32 <= ord(char) < 127 and char not in {'"', "\\", ";"} else "_"
+            char
+            if 32 <= ord(char) < 127 and char not in {'"', "\\", ";"}
+            else "_"
             for char in filename
         ) or "download"
         completed = False
+        sent = 0
         try:
-            self.send_response(200)
+            self.send_response(status)
             self.send_header("Content-Type", "application/octet-stream")
-            self.send_header("Content-Length", str(current_size))
+            self.send_header("Content-Length", str(length))
+            if status == 206:
+                self.send_header(
+                    "Content-Range",
+                    f"bytes {start}-{end}/{current_size}",
+                )
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("ETag", etag)
             self.send_header(
                 "Content-Disposition",
                 f"attachment; filename=\"{ascii_name}\"; "
                 f"filename*=UTF-8''{quote(filename, safe='')}",
             )
-            self.send_header("Cache-Control", "no-store")
+            self.send_header(
+                "Set-Cookie",
+                self._download_cookie_header(
+                    download_id,
+                    session_value,
+                ),
+            )
+            self.send_header("Cache-Control", "private, no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
             if normalized_origin is not None:
                 self.send_header(
@@ -1258,28 +1724,71 @@ class UploadHandler(BaseHTTPRequestHandler):
                 self.send_header("Vary", "Origin")
             self.send_header(
                 "Access-Control-Expose-Headers",
-                "Content-Disposition, Content-Length",
+                "Accept-Ranges, Content-Disposition, "
+                "Content-Length, Content-Range, ETag",
             )
             self.end_headers()
-            remaining = current_size
+            if self.command == "HEAD":
+                return
+            remaining = length
+            cancelled = False
+            sent_since_cancel_check = 0
+            next_cancel_check = 0.0
+            next_progress_write = 0.0
             with source.open("rb", buffering=0) as handle:
+                handle.seek(start)
                 while remaining:
+                    now_monotonic = time.monotonic()
+                    if (
+                        now_monotonic >= next_cancel_check
+                        or sent_since_cancel_check
+                        >= DOWNLOAD_CANCEL_CHECK_BYTES
+                    ):
+                        if self.agent.state.download_cancelled(download_id):
+                            cancelled = True
+                            self.close_connection = True
+                            break
+                        sent_since_cancel_check = 0
+                        next_cancel_check = (
+                            now_monotonic + DOWNLOAD_CANCEL_CHECK_SECONDS
+                        )
                     block = handle.read(min(BUFFER_BYTES, remaining))
                     if not block:
                         raise ConnectionError("下载源文件提前结束")
                     self.wfile.write(block)
+                    sent += len(block)
                     remaining -= len(block)
-            self.wfile.flush()
-            completed = True
+                    sent_since_cancel_check += len(block)
+                    now_monotonic = time.monotonic()
+                    if now_monotonic >= next_progress_write:
+                        self.agent.state.record_download_progress(
+                            download_id,
+                            start + sent,
+                        )
+                        next_progress_write = (
+                            now_monotonic + DOWNLOAD_PROGRESS_INTERVAL_SECONDS
+                        )
+            if not cancelled:
+                self.wfile.flush()
+                completed = (
+                    current_size == 0
+                    or (start == 0 and end == current_size - 1)
+                )
         except (BrokenPipeError, ConnectionError, ConnectionResetError):
             self.close_connection = True
         except OSError:
             self.close_connection = True
         finally:
-            self.agent.state.finish_download(
-                str(download["id"]),
-                completed=completed,
-            )
+            if self.command != "HEAD":
+                if sent:
+                    self.agent.state.record_download_progress(
+                        download_id,
+                        start + sent,
+                    )
+                self.agent.state.finish_download(
+                    download_id,
+                    completed=completed,
+                )
 
     def do_PUT(self) -> None:
         path = self.path.split("?", 1)[0]
@@ -1403,9 +1912,23 @@ def control_main(config: Config, action: str, payload: dict[str, Any]) -> dict[s
             "partBytes": config.part_bytes,
             "batchUploadsSupported": True,
             "downloadsSupported": True,
+            "resumableDownloadsSupported": True,
+            "downloadProgressSupported": True,
+            "downloadCancellationSupported": True,
+            "downloadStagingDirectory": str(
+                config.download_staging_dir
+            ),
         }
     if action == "create_download":
         return state.create_download(payload)
+    if action == "get_download":
+        return state.download_status(
+            str(payload.get("downloadId", ""))
+        )
+    if action == "cancel_download":
+        return state.cancel_download(
+            str(payload.get("downloadId", ""))
+        )
     upload_id = str(payload.get("uploadId", ""))
     if action == "create":
         return state.create(payload)

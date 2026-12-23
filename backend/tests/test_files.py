@@ -632,7 +632,11 @@ class RealSFTPFileApiTests(unittest.TestCase):
     def test_remote_sftp_fallback_reports_progress_and_keeps_partials(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with (
+            tempfile.TemporaryDirectory() as data_dir,
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.dict(os.environ, {"OPSDECK_DATA_DIR": data_dir}),
+        ):
             root = Path(temp_dir)
             payload = os.urandom(ARCHIVE_CHUNK_SIZE * 3 + 23)
             (root / "large.bin").write_bytes(payload)
@@ -722,7 +726,11 @@ class RealSFTPFileApiTests(unittest.TestCase):
                 server.close()
 
     def test_list_mkdir_and_delete_over_real_sftp(self) -> None:
-        with tempfile.TemporaryDirectory() as temp_dir:
+        with (
+            tempfile.TemporaryDirectory() as data_dir,
+            tempfile.TemporaryDirectory() as temp_dir,
+            patch.dict(os.environ, {"OPSDECK_DATA_DIR": data_dir}),
+        ):
             root = Path(temp_dir)
             (root / "existing.log").write_text("existing", encoding="utf-8")
             server = LocalSFTPServer(root).start()

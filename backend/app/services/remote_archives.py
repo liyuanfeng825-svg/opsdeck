@@ -12,6 +12,11 @@ from typing import Callable
 import paramiko
 
 from app.core.errors import ApiError, ErrorCode
+from app.services.remote_commands import (
+    extract_remote_pid,
+    terminate_remote_process_group,
+    wrap_setsid_with_pid,
+)
 from app.services.sessions import AuthSession
 
 
@@ -459,17 +464,7 @@ def run_remote_archive(
     remote_config = dict(config)
     remote_config["cancelPath"] = cancel_path
     command = build_remote_archive_command(remote_config)
-    wrapped = shlex.join(
-        (
-            "setsid",
-            "sh",
-            "-c",
-            (
-                f"printf '{REMOTE_PID_PREFIX} %s\\n' $$; "
-                f"exec {command}"
-            ),
-        )
-    )
+    wrapped = wrap_setsid_with_pid(command, REMOTE_PID_PREFIX)
     parser = _EventParser(on_progress)
     remote_pid: int | None = None
     cancel_sent = False
@@ -477,9 +472,19 @@ def run_remote_archive(
     exit_code: int | None = None
     server_connection = session.get_connection(server_id)
     try:
-        stdin, stdout, _ = server_connection.exec_command(
-            f"{wrapped} 2>&1"
-        )
+        try:
+            stdin, stdout, _ = server_connection.exec_command(
+                f"{wrapped} 2>&1"
+            )
+        except paramiko.SSHException as exc:
+            transport = getattr(server_connection, "get_transport", lambda: None)()
+            if transport is not None and transport.is_active():
+                return RemoteArchiveOutcome(
+                    status="failed",
+                    message=str(exc),
+                    runner_unavailable=True,
+                )
+            raise
         stdin.close()
         channel = stdout.channel
         while True:
@@ -487,12 +492,7 @@ def run_remote_archive(
                 chunk = channel.recv(65536)
                 text = chunk.decode("utf-8", errors="replace")
                 if remote_pid is None:
-                    match = re.search(
-                        rf"{REMOTE_PID_PREFIX} ([0-9]+)",
-                        text,
-                    )
-                    if match is not None:
-                        remote_pid = int(match.group(1))
+                    remote_pid = extract_remote_pid(chunk, REMOTE_PID_PREFIX)
                 parser.feed(text)
                 continue
             if is_cancelled() and not cancel_sent:
@@ -518,7 +518,7 @@ def run_remote_archive(
                 and time.monotonic() >= cancel_deadline
             ):
                 if remote_pid is not None:
-                    _terminate_remote_process(
+                    terminate_remote_process_group(
                         server_connection,
                         remote_pid,
                     )
@@ -573,24 +573,6 @@ def _remove_cancel_marker(connection, path: str) -> None:
         _, stdout, _ = connection.exec_command(
             shlex.join(("rm", "-f", "--", path)),
         )
-        stdout.channel.recv_exit_status()
-        stdout.channel.close()
-    except Exception:
-        pass
-
-
-def _terminate_remote_process(connection, pid: int) -> None:
-    try:
-        command = shlex.join(
-            (
-                "sh",
-                "-c",
-                f"kill -TERM -- -{pid} 2>/dev/null || exit 0; "
-                "sleep 0.3; "
-                f"kill -KILL -- -{pid} 2>/dev/null || true",
-            )
-        )
-        _, stdout, _ = connection.exec_command(command)
         stdout.channel.recv_exit_status()
         stdout.channel.close()
     except Exception:

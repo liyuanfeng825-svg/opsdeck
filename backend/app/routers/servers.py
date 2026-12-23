@@ -21,6 +21,7 @@ from app.services import (
     connect_ssh_credentials,
     configured_server_store,
 )
+from app.services.configured_servers import ensure_direct_connectivity
 from app.services.direct_agent_config import direct_agent_provisioner
 from app.services.direct_mesh import direct_mesh_service
 
@@ -42,43 +43,6 @@ def _ensure_direct_agent(
         session.note_error(server_id, message)
         return message
     return None
-
-
-def _repair_connected_servers(session: AuthSession) -> None:
-    connected = [
-        record.server.id
-        for record in session.records_snapshot()
-        if record.is_connected()
-    ]
-    if not connected:
-        return
-    mesh_error: str | None = None
-    with session.mesh_lock:
-        try:
-            direct_mesh_service.ensure_session(session)
-        except Exception as exc:
-            mesh_error = str(exc) or "服务器互传关系仍未恢复"
-        for server_id in connected:
-            agent_error: str | None = None
-            try:
-                direct_agent_provisioner.ensure_server(
-                    session,
-                    server_id,
-                    page_origin=session.page_origin,
-                )
-            except Exception as exc:
-                agent_error = (
-                    str(exc) or "浏览器直传端配置仍未恢复"
-                )
-            errors = [
-                message
-                for message in (mesh_error, agent_error)
-                if message
-            ]
-            session.note_error(
-                server_id,
-                "；".join(errors) if errors else None,
-            )
 
 
 def _credentials_for(
@@ -224,7 +188,7 @@ def test_server(
 def refresh_servers(
     session: Annotated[AuthSession, Depends(require_session)],
 ) -> ApiResponse[ServerListResp]:
-    _repair_connected_servers(session)
+    ensure_direct_connectivity(session)
     data = ServerListResp(servers=session.list_servers())
     return ApiResponse[ServerListResp](data=data)
 
@@ -249,22 +213,7 @@ def reconnect_server(
         session.mark_failed(server_id)
         raise
     record = session.replace_connection(server_id, connection)
-    mesh_error: str | None = None
-    with session.mesh_lock:
-        try:
-            direct_mesh_service.ensure_session(session)
-        except Exception as exc:
-            mesh_error = str(exc) or "服务器互传关系仍未恢复"
-        agent_error = _ensure_direct_agent(session, server_id)
-        errors = [
-            message
-            for message in (mesh_error, agent_error)
-            if message
-        ]
-        session.note_error(
-            server_id,
-            "；".join(errors) if errors else None,
-        )
+    ensure_direct_connectivity(session, [server_id])
     return ApiResponse[AddServerResp](
         data=AddServerResp(server=record.server)
     )

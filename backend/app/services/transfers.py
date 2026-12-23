@@ -1,18 +1,17 @@
 from __future__ import annotations
 
 import errno
-import mimetypes
 import os
 import posixpath
-import shutil
+import shlex
 import stat
-import tempfile
-import zipfile
-from dataclasses import dataclass, field
+import time
+from queue import Empty, Queue
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from secrets import token_urlsafe
-from threading import Event, RLock
+from threading import Event, Lock, RLock, Thread
 from typing import BinaryIO, Callable
 
 import paramiko
@@ -26,25 +25,38 @@ from app.schemas import (
 )
 from app.services.direct_rsync import (
     DirectRsyncExecutor,
-    build_direct_copy_command,
-    build_extract_directory_command,
     build_local_stage_copy_command,
-    build_pack_directory_command,
-    build_pack_items_command,
+    build_stage_copy_command,
 )
 from app.services.files import join_path, normalize_path, validate_name
+from app.services.remote_commands import (
+    RemoteCommandResult,
+    SSHRemoteCommandRunner,
+)
 from app.services.sessions import AuthSession
 from app.services.transfer_capabilities import (
+    DirectTransferReadiness,
     probe_direct_transfer_readiness,
 )
-from app.services.transfer_routes import (
-    DirectTransferReadiness,
-    choose_transfer_mode,
+from app.services.transfer_journal import (
+    JournaledTransfer,
+    TransferJournal,
+    decode_transfer_names,
+    encode_transfer_names,
+    transfer_owner_key,
 )
 
 
 CHUNK_SIZE = 256 * 1024
-MAX_UPLOAD_CHUNK_BYTES = 8 * 1024 * 1024
+DIRECT_RETRY_DELAYS = (1.0, 2.0, 4.0)
+DIRECT_RETRYABLE_EXIT_CODES = {10, 12, 20, 23, 24, 30, 35, 255, None}
+_DIRECT_NON_RETRYABLE_DETAILS = (
+    "no space left on device",
+    "permission denied",
+    "read-only file system",
+    "no such file or directory",
+    "disk quota exceeded",
+)
 
 
 class _TransferCancelled(Exception):
@@ -58,25 +70,6 @@ class FileInfo:
 
 
 @dataclass(frozen=True)
-class DownloadArtifact:
-    path: Path
-    filename: str
-    media_type: str
-    remove_after: bool = True
-
-
-@dataclass(frozen=True)
-class UploadJob:
-    session_id: str
-    task_id: str
-    source: str
-    target_path: str
-    uploads: list[tuple[str, BinaryIO]]
-    upload_paths: list[str]
-    overwrite: bool
-
-
-@dataclass(frozen=True)
 class TransferJob:
     session_id: str
     task_id: str
@@ -86,52 +79,34 @@ class TransferJob:
     names: list[str]
 
 
-@dataclass
-class ChunkUploadSession:
-    upload_id: str
-    session_id: str
-    task_id: str
-    source: str
-    target_path: str
-    relative_paths: list[str]
-    sizes: list[int]
-    overwrite: bool
-    backend: "_LocalBackend | _SFTPBackend | None" = None
-    offsets: list[int] = field(default_factory=list)
-    created_files: list[bool] = field(default_factory=list)
-    writers: list[BinaryIO | None] = field(default_factory=list)
-    known_directories: set[str] = field(default_factory=set)
-    completed: bool = False
-    cancelled: bool = False
-    lock: RLock = field(default_factory=RLock)
+def probe_remote_available_bytes(
+    session: AuthSession,
+    server_id: str,
+    path: str,
+) -> int | None:
+    """Return available bytes for a remote directory when df is available."""
 
-
-def normalize_upload_path(raw: str, fallback: str) -> str:
-    """Validate a browser-supplied relative path without allowing traversal."""
-    candidate = raw if raw else fallback
-    if not candidate or "\x00" in candidate:
-        raise ApiError(ErrorCode.PATH_INVALID, "上传路径无效")
-    candidate = candidate.replace("\\", "/")
-    if candidate.startswith("/"):
-        raise ApiError(ErrorCode.PATH_INVALID, "上传路径必须是相对路径")
-    parts = candidate.split("/")
-    if any(part in {"", ".", ".."} for part in parts):
-        raise ApiError(ErrorCode.PATH_INVALID, "上传路径无效")
-    if (
-        len(parts[0]) == 2
-        and parts[0][0].isalpha()
-        and parts[0][1] == ":"
-    ):
-        raise ApiError(ErrorCode.PATH_INVALID, "上传路径必须是相对路径")
-    for part in parts:
-        validate_name(part)
-    return "/".join(parts)
-
-
-def join_relative(base: str, relative_path: str) -> str:
-    if base == "/":
-        return f"/{relative_path}"
-    return f"{base.rstrip('/')}/{relative_path}"
+    command = shlex.join(
+        (
+            "sh",
+            "-c",
+            'df -Pk "$1" | awk \'NR == 2 { print $4 }\'',
+            "opsdeck-space-check",
+            path,
+        )
+    )
+    result = SSHRemoteCommandRunner().run(
+        session,
+        server_id,
+        command,
+        timeout=10,
+    )
+    if result.exit_code != 0:
+        return None
+    try:
+        return int(result.stdout.strip().splitlines()[-1]) * 1024
+    except (IndexError, ValueError):
+        return None
 
 
 def _file_error(exc: BaseException) -> ApiError:
@@ -354,10 +329,20 @@ class TransferService:
         ]
         | None = None,
         direct_executor: DirectRsyncExecutor | None = None,
+        space_probe: Callable[[AuthSession, str, str], int | None]
+        | None = None,
+        direct_retry_delays: tuple[float, ...] = DIRECT_RETRY_DELAYS,
+        journal: TransferJournal | None = None,
+        journal_path: Path | None = None,
+        worker_count: int = 2,
+        session_detacher: Callable[
+            [AuthSession, list[str]],
+            AuthSession,
+        ]
+        | None = None,
     ) -> None:
         self.local_root = local_root
         self._tasks: dict[str, tuple[str, TransferTask]] = {}
-        self._uploads: dict[str, ChunkUploadSession] = {}
         self._transfer_cancel_events: dict[str, Event] = {}
         self._lock = RLock()
         self._direct_probe = (
@@ -366,6 +351,26 @@ class TransferService:
         self._direct_executor = (
             direct_executor or DirectRsyncExecutor()
         )
+        self._space_probe = (
+            space_probe or probe_remote_available_bytes
+        )
+        self._direct_retry_delays = direct_retry_delays
+        self._journal = journal
+        self._journal_path = journal_path
+        self._session_detacher = session_detacher
+        self._journal_context: dict[
+            str,
+            tuple[str, TransferJob],
+        ] = {}
+        self._progress_saved_at: dict[str, float] = {}
+        self._active_jobs: set[str] = set()
+        self._worker_count = max(1, worker_count)
+        self._queue: Queue[
+            tuple[AuthSession, TransferJob, bool]
+            | None
+        ] = Queue()
+        self._workers: list[Thread] = []
+        self._workers_lock = Lock()
 
     def create(
         self,
@@ -376,6 +381,187 @@ class TransferService:
         job = self.prepare_transfer(session_id, session, req)
         self.run_transfer(session, job)
         return job.task_id
+
+    def submit_transfer(
+        self,
+        session: AuthSession,
+        job: TransferJob,
+    ) -> None:
+        """Run a transfer on a task-owned connection and worker thread."""
+
+        server_ids = [
+            source
+            for source in (
+                job.req.from_info.source,
+                job.req.to_info.source,
+            )
+            if source != "local"
+        ]
+        detached = bool(server_ids)
+        execution_session = self._detached_session(session, server_ids)
+        close_session = detached and execution_session is not session
+        self._enqueue_transfer(
+            execution_session,
+            job,
+            close_session=close_session,
+        )
+
+    def recover_for_session(self, session: AuthSession) -> None:
+        """Resume journaled transfers owned by the newly logged-in server."""
+
+        if (
+            self._journal is None
+            and (
+                self._journal_path is None
+                or not self._journal_path.exists()
+            )
+        ):
+            return
+        journal = self._get_journal()
+        if journal is None:
+            return
+        owner = transfer_owner_key(session.server)
+        for stored in journal.incomplete_for_owner(owner):
+            with self._lock:
+                existing = self._tasks.get(stored.task_id)
+                active = stored.task_id in self._active_jobs
+            if active:
+                continue
+            if (
+                existing is not None
+                and existing[1].status
+                in {"success", "failed", "cancelled"}
+            ):
+                self._persist_task(existing[1], force=True)
+                continue
+            try:
+                req = TransferReq.model_validate_json(stored.request_json)
+                task = TransferTask.model_validate_json(stored.task_json)
+                job = TransferJob(
+                    session_id=session.session_id,
+                    task_id=stored.task_id,
+                    req=req,
+                    from_path=stored.from_path,
+                    to_path=stored.to_path,
+                    names=decode_transfer_names(stored.names_json),
+                )
+            except Exception:
+                continue
+            task.status = "queued"
+            task.stage = None
+            task.speed = 0
+            with self._lock:
+                self._tasks[stored.task_id] = (
+                    session.session_id,
+                    task,
+                )
+                self._journal_context[stored.task_id] = (owner, job)
+                self._transfer_cancel_events.setdefault(
+                    stored.task_id,
+                    Event(),
+                )
+            self._persist_task(task, force=True)
+            Thread(
+                target=self._recover_transfer,
+                args=(session, job),
+                name=f"opsdeck-recover-{stored.task_id[:12]}",
+                daemon=True,
+            ).start()
+
+    def _recover_transfer(
+        self,
+        session: AuthSession,
+        job: TransferJob,
+    ) -> None:
+        required = {
+            source
+            for source in (
+                job.req.from_info.source,
+                job.req.to_info.source,
+            )
+            if source != "local"
+        }
+        deadline = time.monotonic() + 60
+        while not session.is_closed and time.monotonic() < deadline:
+            try:
+                for source in required:
+                    session.get_connection(source)
+                detached = self._detached_session(
+                    session,
+                    list(required),
+                )
+                self._enqueue_transfer(
+                    detached,
+                    job,
+                    close_session=detached is not session,
+                )
+                return
+            except Exception:
+                session.closed_event.wait(0.5)
+        # Keep the journal entry incomplete. The next login can try again.
+
+    def _enqueue_transfer(
+        self,
+        session: AuthSession,
+        job: TransferJob,
+        *,
+        close_session: bool,
+    ) -> None:
+        with self._lock:
+            if job.task_id in self._active_jobs:
+                if close_session:
+                    session.close()
+                return
+            self._active_jobs.add(job.task_id)
+        try:
+            self._start_workers()
+            self._queue.put((session, job, close_session))
+        except Exception:
+            with self._lock:
+                self._active_jobs.discard(job.task_id)
+            if close_session:
+                session.close()
+            raise
+
+    def _detached_session(
+        self,
+        session: AuthSession,
+        server_ids: list[str],
+    ) -> AuthSession:
+        if not server_ids:
+            return session
+        if self._session_detacher is not None:
+            return self._session_detacher(session, server_ids)
+        return session.detached_for_transfer(server_ids)
+
+    def _start_workers(self) -> None:
+        with self._workers_lock:
+            while len(self._workers) < self._worker_count:
+                worker = Thread(
+                    target=self._transfer_worker,
+                    name=f"opsdeck-transfer-{len(self._workers) + 1}",
+                    daemon=True,
+                )
+                self._workers.append(worker)
+                worker.start()
+
+    def _transfer_worker(self) -> None:
+        while True:
+            try:
+                item = self._queue.get(timeout=1)
+            except Empty:
+                continue
+            if item is None:
+                return
+            session, job, close_session = item
+            try:
+                self.run_transfer(session, job)
+            finally:
+                with self._lock:
+                    self._active_jobs.discard(job.task_id)
+                if close_session:
+                    session.close()
+                self._queue.task_done()
 
     def prepare_transfer(
         self,
@@ -421,7 +607,7 @@ class TransferService:
                 except Exception:
                     continue
             task.total_bytes = total_bytes
-            return TransferJob(
+            job = TransferJob(
                 session_id=session_id,
                 task_id=task.task_id,
                 req=req,
@@ -429,6 +615,13 @@ class TransferService:
                 to_path=to_path,
                 names=names,
             )
+            with self._lock:
+                self._journal_context[task.task_id] = (
+                    transfer_owner_key(session.server),
+                    job,
+                )
+            self._persist_task(task, force=True)
+            return job
         except Exception:
             task.status = "failed"
             task.finished_at = datetime.now(timezone.utc)
@@ -457,6 +650,7 @@ class TransferService:
             self._finish_transfer_cancelled(task)
             with self._lock:
                 self._transfer_cancel_events.pop(job.task_id, None)
+            self._persist_task(task, force=True)
             return
 
         source: _LocalBackend | _SFTPBackend | None = None
@@ -524,6 +718,7 @@ class TransferService:
                     item.status = "failed"
                     item.error = item.error or error.message
         finally:
+            self._persist_task(task, force=True)
             with self._lock:
                 self._transfer_cancel_events.pop(job.task_id, None)
             if target is not source and target is not None:
@@ -632,6 +827,15 @@ class TransferService:
                     ErrorCode.PATH_INVALID,
                     f"{name} 不是普通文件或文件夹",
                 )
+            if (
+                same_server
+                and info.is_dir
+                and self._path_is_within(job.to_path, source_path)
+            ):
+                raise ApiError(
+                    ErrorCode.PATH_INVALID,
+                    f"不能把文件夹复制到自身内部：{name}",
+                )
             if target.exists(target_path) and not req.overwrite:
                 raise ApiError(
                     ErrorCode.PATH_INVALID,
@@ -644,30 +848,12 @@ class TransferService:
 
         self._check_transfer_cancel(cancel_event)
 
-        if (
-            not same_server
-            and len(job.names) == 1
-            and not source_items[job.names[0]][0].is_dir
-        ):
-            copied = self._direct_single_file(
+        if not same_server:
+            self._direct_cross_server_batch(
                 session,
                 job,
-                source,
-                target,
-                source_paths[0],
-                target_paths[0],
-                task,
-                cancel_event,
-            )
-            self._set_byte_progress(task, copied)
-        elif not same_server:
-            self._direct_archive_batch(
-                session,
-                job,
-                source,
                 target,
                 source_paths,
-                target_paths,
                 source_items,
                 task,
                 cancel_event,
@@ -741,68 +927,115 @@ class TransferService:
                 + self._direct_unavailable_reason(readiness),
             )
 
-    def _direct_single_file(
+    def _run_direct_copy(
         self,
         session: AuthSession,
-        job: TransferJob,
-        source: _LocalBackend | _SFTPBackend,
-        target: _LocalBackend | _SFTPBackend,
-        source_path: str,
-        target_path: str,
-        task: TransferTask,
+        source_id: str,
+        command: str,
+        *,
         cancel_event: Event,
-    ) -> int:
-        source_id = job.req.from_info.source
-        target_id = job.req.to_info.source
-        self._require_direct_ready(session, source_id, target_id)
-        target_server = session.get_record(target_id).server
-        source_info = source.stat(source_path)
-        command = build_direct_copy_command(
-            source_path,
-            target_path,
-            target_server.host,
-            target_server.port,
-            target_server.user,
-            overwrite=job.req.overwrite,
-        )
-        task.stage = "transferring"
-        result = self._direct_executor.run(
-            session,
-            source_id,
-            command,
-            cancel_event=cancel_event,
-            on_progress=lambda copied: self._set_byte_progress(
-                task,
-                copied,
-            ),
-        )
-        self._check_transfer_cancel(cancel_event)
-        if result.exit_code is None or result.exit_code != 0:
-            raise self._direct_command_error("直接传输", result)
-        copied = target.stat(target_path)
-        if (
-            not target.is_regular_file(target_path)
-            or copied.size != source_info.size
-        ):
-            raise ApiError(
-                ErrorCode.INTERNAL_ERROR,
-                "直接传输完成，但目标文件检查失败",
-            )
-        return copied.size
+        on_progress: Callable[[int], None],
+    ) -> RemoteCommandResult:
+        """Retry transient rsync failures; staged files make every retry resumable."""
 
-    def _direct_archive_batch(
+        max_attempts = 1 + len(self._direct_retry_delays)
+        result = RemoteCommandResult(None, stderr="传输尚未开始")
+        for attempt in range(max_attempts):
+            self._check_transfer_cancel(cancel_event)
+            result = self._direct_executor.run(
+                session,
+                source_id,
+                command,
+                cancel_event=cancel_event,
+                on_progress=on_progress,
+            )
+            if cancel_event.is_set():
+                raise _TransferCancelled
+            if result.exit_code == 0:
+                return result
+            if (
+                attempt + 1 >= max_attempts
+                or not self._is_retryable_copy_result(result)
+            ):
+                return result
+            delay = self._direct_retry_delays[attempt]
+            if delay > 0 and cancel_event.wait(delay):
+                raise _TransferCancelled
+        return result
+
+    @staticmethod
+    def _is_retryable_copy_result(
+        result: RemoteCommandResult,
+    ) -> bool:
+        detail = f"{result.stderr}\n{result.stdout}".casefold()
+        if any(
+            marker in detail
+            for marker in _DIRECT_NON_RETRYABLE_DETAILS
+        ):
+            return False
+        if result.exit_code in DIRECT_RETRYABLE_EXIT_CODES:
+            if result.exit_code is not None:
+                return True
+            return any(
+                marker in detail
+                for marker in (
+                    "timed out",
+                    "timeout",
+                    "connection reset",
+                    "broken pipe",
+                    "connection closed",
+                    "remote end closed",
+                    "connection refused",
+                    "network is unreachable",
+                    "未连接",
+                    "通道已关闭",
+                )
+            )
+        return False
+
+    def _ensure_space(
+        self,
+        session: AuthSession,
+        server_id: str,
+        path: str,
+        required_bytes: int,
+    ) -> None:
+        available = self._space_probe(session, server_id, path)
+        if available is None:
+            return
+        safety_margin = max(
+            64 * 1024 * 1024,
+            int(required_bytes * 0.05),
+        )
+        required = required_bytes + safety_margin
+        if available >= required:
+            return
+
+        def format_size(value: int) -> str:
+            if value >= 1024 ** 3:
+                return f"{value / (1024 ** 3):.2f} GiB"
+            if value >= 1024 ** 2:
+                return f"{value / (1024 ** 2):.2f} MiB"
+            return f"{value} B"
+
+        raise ApiError(
+            ErrorCode.INTERNAL_ERROR,
+            "目标磁盘空间不足："
+            f"可用 {format_size(available)}，"
+            f"本次至少需要 {format_size(required)}",
+        )
+
+    def _direct_cross_server_batch(
         self,
         session: AuthSession,
         job: TransferJob,
-        source: _LocalBackend | _SFTPBackend,
         target: _LocalBackend | _SFTPBackend,
         source_paths: list[str],
-        target_paths: list[str],
         source_items: dict[str, tuple[FileInfo, int]],
         task: TransferTask,
         cancel_event: Event,
     ) -> None:
-        """跨服务器时把整批项目打成一个包，只进行一次 source→target 传输。"""
+        """Rsync into a hidden staging directory on the target filesystem."""
 
         source_id = job.req.from_info.source
         target_id = job.req.to_info.source
@@ -811,9 +1044,6 @@ class TransferService:
         logical_bytes = sum(
             logical for _, logical in source_items.values()
         )
-        archive_name = f"opsdeck-transfer-{job.task_id}.tar.gz"
-        source_archive = f"/tmp/{archive_name}"
-        target_archive = f"/tmp/{archive_name}"
         staging = join_path(
             job.to_path,
             f".opsdeck-transfer-{job.task_id}",
@@ -822,74 +1052,44 @@ class TransferService:
             job.to_path,
             f".opsdeck-backup-{job.task_id}",
         )
-        source_archive_created = False
-        target_archive_created = False
         staging_created = False
         try:
-            if (
-                source.exists(source_archive)
-                or target.exists(target_archive)
-                or target.exists(staging)
-                or target.exists(backup)
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "批量传输的临时路径已存在",
-                )
-            source_archive_created = True
-            target_archive_created = True
+            self._recover_interrupted_publish(
+                target,
+                job.to_path,
+                job.names,
+                staging,
+                backup,
+            )
+            staged_bytes = (
+                self._measure_tree(target, staging)
+                if target.exists(staging)
+                else 0
+            )
+            self._ensure_space(
+                session,
+                target_id,
+                job.to_path,
+                max(0, logical_bytes - min(logical_bytes, staged_bytes)),
+            )
+            staging_created = target.exists(staging)
+            if not staging_created:
+                target.mkdir(staging)
+                staging_created = True
             task.total_bytes = logical_bytes
             task.done_bytes = 0
             task.progress = 0
             task.speed = 0
-            task.stage = "packing"
-            packed = self._direct_executor.run(
-                session,
-                source_id,
-                build_pack_items_command(
-                    job.from_path,
-                    job.names,
-                    source_archive,
-                    progress=True,
-                ),
-                cancel_event=cancel_event,
-                on_progress=lambda processed: self._set_byte_progress(
-                    task,
-                    processed,
-                ),
-                progress_kind="pack",
-            )
-            self._check_transfer_cancel(cancel_event)
-            if packed.exit_code is None or packed.exit_code != 0:
-                raise self._direct_command_error(
-                    "源服务器打包",
-                    packed,
-                )
-            self._set_byte_progress(task, logical_bytes)
-            archive_info = source.stat(source_archive)
-            if (
-                not source.is_regular_file(source_archive)
-                or archive_info.size <= 0
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "源服务器打包完成，但压缩包检查失败",
-                )
-
-            task.total_bytes = archive_info.size
-            task.done_bytes = 0
-            task.progress = 0
-            task.speed = 0
             task.stage = "transferring"
-            transferred = self._direct_executor.run(
+            result = self._run_direct_copy(
                 session,
                 source_id,
-                build_direct_copy_command(
-                    source_archive,
-                    target_archive,
-                    target_server.host,
-                    target_server.port,
-                    target_server.user,
+                build_stage_copy_command(
+                    source_paths,
+                    staging,
+                    target_host=target_server.host,
+                    target_port=target_server.port,
+                    target_user=target_server.user,
                 ),
                 cancel_event=cancel_event,
                 on_progress=lambda copied: self._set_byte_progress(
@@ -898,51 +1098,10 @@ class TransferService:
                 ),
             )
             self._check_transfer_cancel(cancel_event)
-            if (
-                transferred.exit_code is None
-                or transferred.exit_code != 0
-            ):
+            if result.exit_code is None or result.exit_code != 0:
                 raise self._direct_command_error(
-                    "批量直接传输",
-                    transferred,
-                )
-            copied_archive = target.stat(target_archive)
-            if (
-                not target.is_regular_file(target_archive)
-                or copied_archive.size != archive_info.size
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "直接传输完成，但目标压缩包检查失败",
-                )
-
-            task.total_bytes = logical_bytes
-            task.done_bytes = 0
-            task.progress = 0
-            task.speed = 0
-            task.stage = "unpacking"
-            target.mkdir(staging)
-            staging_created = True
-            extracted = self._direct_executor.run(
-                session,
-                target_id,
-                build_extract_directory_command(
-                    target_archive,
-                    staging,
-                    progress=True,
-                ),
-                cancel_event=cancel_event,
-                on_progress=lambda processed: self._set_byte_progress(
-                    task,
-                    processed,
-                ),
-                progress_kind="unpack",
-            )
-            self._check_transfer_cancel(cancel_event)
-            if extracted.exit_code is None or extracted.exit_code != 0:
-                raise self._direct_command_error(
-                    "目标服务器解压",
-                    extracted,
+                    "跨服务器直接传输",
+                    result,
                 )
             self._verify_staged_items(
                 target,
@@ -962,10 +1121,6 @@ class TransferService:
             task.done_bytes = 0
             self._set_byte_progress(task, logical_bytes)
         finally:
-            if source_archive_created:
-                self._remove_if_exists(source, source_archive)
-            if target_archive_created:
-                self._remove_if_exists(target, target_archive)
             if staging_created:
                 try:
                     if target.exists(staging):
@@ -999,15 +1154,33 @@ class TransferService:
         )
         staging_created = False
         try:
-            if target.exists(staging) or target.exists(backup):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "同服务器传输的临时路径已存在",
-                )
-            target.mkdir(staging)
-            staging_created = True
+            self._recover_interrupted_publish(
+                target,
+                job.to_path,
+                job.names,
+                staging,
+                backup,
+            )
+            logical_bytes = sum(
+                logical for _, logical in source_items.values()
+            )
+            staged_bytes = (
+                self._measure_tree(target, staging)
+                if target.exists(staging)
+                else 0
+            )
+            self._ensure_space(
+                session,
+                job.req.from_info.source,
+                job.to_path,
+                max(0, logical_bytes - min(logical_bytes, staged_bytes)),
+            )
+            staging_created = target.exists(staging)
+            if not staging_created:
+                target.mkdir(staging)
+                staging_created = True
             task.stage = "transferring"
-            result = self._direct_executor.run(
+            result = self._run_direct_copy(
                 session,
                 job.req.from_info.source,
                 build_local_stage_copy_command(
@@ -1040,6 +1213,7 @@ class TransferService:
                 backup,
                 overwrite=job.req.overwrite,
             )
+            self._set_byte_progress(task, logical_bytes)
         finally:
             if staging_created:
                 try:
@@ -1047,6 +1221,42 @@ class TransferService:
                         self._remove_tree(target, staging)
                 except Exception:
                     pass
+
+    def _recover_interrupted_publish(
+        self,
+        backend: _LocalBackend | _SFTPBackend,
+        target_parent: str,
+        names: list[str],
+        staging: str,
+        backup: str,
+    ) -> None:
+        """Roll an interrupted same-filesystem publish back to its staging state."""
+
+        if not backend.exists(backup):
+            return
+        for name in names:
+            destination = join_path(target_parent, name)
+            staged = join_path(staging, name)
+            saved = join_path(backup, name)
+            if not backend.exists(saved):
+                continue
+            destination_exists = backend.exists(destination)
+            staged_exists = backend.exists(staged)
+            if destination_exists:
+                if staged_exists:
+                    raise ApiError(
+                        ErrorCode.INTERNAL_ERROR,
+                        f"发布恢复状态冲突：{name} 同时存在目标项和暂存项",
+                    )
+                backend.rename(destination, staged)
+            backend.rename(saved, destination)
+        remaining = backend.listdir(backup)
+        if remaining:
+            raise ApiError(
+                ErrorCode.INTERNAL_ERROR,
+                "发布恢复后备份目录仍有未识别项目，请人工核对",
+            )
+        backend.rmdir(backup)
 
     def _verify_staged_items(
         self,
@@ -1181,9 +1391,10 @@ class TransferService:
             raise _TransferCancelled
 
     @staticmethod
-    def _use_relay(task: TransferTask, reason: str) -> None:
-        task.route = "relay"
-        task.route_reason = reason
+    def _path_is_within(path: str, parent: str) -> bool:
+        if parent == "/":
+            return path.startswith("/")
+        return path == parent or path.startswith(f"{parent}/")
 
     @staticmethod
     def _direct_unavailable_reason(
@@ -1199,308 +1410,6 @@ class TransferService:
         ):
             return "源服务器无法免交互 SSH 连接目标服务器"
         return "直连条件未全部满足"
-
-    def _try_direct_copy(
-        self,
-        session: AuthSession,
-        job: TransferJob,
-        source: _LocalBackend | _SFTPBackend,
-        target: _LocalBackend | _SFTPBackend,
-        name: str,
-        task: TransferTask,
-        cancel_event: Event,
-    ) -> int | None:
-        req = job.req
-        if req.type != "server_copy":
-            self._use_relay(task, "此传输类型暂不使用直连")
-            return None
-        if req.operation != "copy":
-            self._use_relay(task, "移动操作仍使用中转")
-            return None
-        if len(job.names) != 1:
-            self._use_relay(task, "一次选择多个文件时仍使用中转")
-            return None
-        if req.from_info.source == req.to_info.source:
-            self._use_relay(task, "同一台服务器内的复制使用中转")
-            return None
-
-        source_path = join_path(job.from_path, name)
-        source_info = source.stat(source_path)
-        target_path = join_path(job.to_path, name)
-        source_is_file = source.is_regular_file(source_path)
-        source_is_directory = (
-            False if source_is_file else source.is_directory(source_path)
-        )
-        if not source_is_file and not source_is_directory:
-            self._use_relay(task, "源项目不是普通文件或文件夹")
-            return None
-        if target.exists(target_path):
-            self._use_relay(task, "目标已存在同名文件")
-            return None
-
-        self._check_transfer_cancel(cancel_event)
-        readiness = self._direct_probe(
-            session,
-            req.from_info.source,
-            req.to_info.source,
-        )
-        self._check_transfer_cancel(cancel_event)
-        if (
-            choose_transfer_mode(req.type, req.operation, readiness)
-            != "direct"
-        ):
-            self._use_relay(
-                task,
-                self._direct_unavailable_reason(readiness),
-            )
-            return None
-
-        target_server = session.get_record(req.to_info.source).server
-        if source_is_directory:
-            return self._try_direct_archive_directory(
-                session,
-                job,
-                source,
-                target,
-                source_path,
-                target_path,
-                target_server.host,
-                target_server.port,
-                target_server.user,
-                task,
-                cancel_event,
-            )
-
-        try:
-            command = build_direct_copy_command(
-                source_path,
-                target_path,
-                target_server.host,
-                target_server.port,
-                target_server.user,
-            )
-        except ValueError:
-            self._use_relay(task, "路径或连接参数无法用于直连")
-            return None
-
-        task.route = "direct"
-        task.route_reason = None
-        task.stage = "transferring"
-        result = self._direct_executor.run(
-            session,
-            req.from_info.source,
-            command,
-            cancel_event=cancel_event,
-            on_progress=lambda copied: self._set_byte_progress(
-                task,
-                copied,
-            ),
-        )
-        self._check_transfer_cancel(cancel_event)
-        if result.exit_code is None or result.exit_code != 0:
-            raise self._direct_command_error("直接传输", result)
-
-        copied = target.stat(target_path)
-        if (
-            not target.is_regular_file(target_path)
-            or copied.size != source_info.size
-        ):
-            raise ApiError(
-                ErrorCode.INTERNAL_ERROR,
-                "直接传输完成，但目标文件检查失败",
-            )
-        task.stage = None
-        return copied.size
-
-    def _try_direct_archive_directory(
-        self,
-        session: AuthSession,
-        job: TransferJob,
-        source: _LocalBackend | _SFTPBackend,
-        target: _LocalBackend | _SFTPBackend,
-        source_path: str,
-        target_path: str,
-        target_host: str,
-        target_port: int,
-        target_user: str,
-        task: TransferTask,
-        cancel_event: Event,
-    ) -> int:
-        logical_bytes = task.total_bytes
-        source_parent = posixpath.dirname(source_path)
-        source_name = posixpath.basename(source_path)
-        target_parent = posixpath.dirname(target_path)
-        target_name = posixpath.basename(target_path)
-        archive_name = f"opsdeck-transfer-{job.task_id}.tar.gz"
-        source_archive = f"/tmp/{archive_name}"
-        target_archive = f"/tmp/{archive_name}"
-        staging_directory = join_path(
-            target_parent,
-            f".opsdeck-transfer-{job.task_id}",
-        )
-        staged_path = join_path(staging_directory, target_name)
-        source_archive_created = False
-        target_archive_created = False
-        staging_created = False
-
-        try:
-            if (
-                source.exists(source_archive)
-                or target.exists(target_archive)
-                or target.exists(staging_directory)
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "目录传输的临时路径已存在",
-                )
-
-            source_archive_created = True
-            target_archive_created = True
-            task.route = "direct"
-            task.route_reason = None
-            task.stage = "packing"
-            task.total_bytes = logical_bytes
-            task.done_bytes = 0
-            task.progress = 0
-            task.speed = 0
-            packed = self._direct_executor.run(
-                session,
-                job.req.from_info.source,
-                build_pack_directory_command(
-                    source_parent,
-                    source_name,
-                    source_archive,
-                    progress=True,
-                ),
-                cancel_event=cancel_event,
-                on_progress=lambda processed: self._set_byte_progress(
-                    task,
-                    processed,
-                ),
-                progress_kind="pack",
-            )
-            self._check_transfer_cancel(cancel_event)
-            if packed.exit_code is None or packed.exit_code != 0:
-                raise self._direct_command_error(
-                    "源服务器打包",
-                    packed,
-                )
-            self._set_byte_progress(task, logical_bytes)
-
-            archive_info = source.stat(source_archive)
-            if (
-                not source.is_regular_file(source_archive)
-                or archive_info.size <= 0
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "源服务器打包完成，但压缩包检查失败",
-                )
-
-            task.total_bytes = archive_info.size
-            task.done_bytes = 0
-            task.progress = 0
-            task.speed = 0
-            task.stage = "transferring"
-            transferred = self._direct_executor.run(
-                session,
-                job.req.from_info.source,
-                build_direct_copy_command(
-                    source_archive,
-                    target_archive,
-                    target_host,
-                    target_port,
-                    target_user,
-                ),
-                cancel_event=cancel_event,
-                on_progress=lambda copied: self._set_byte_progress(
-                    task,
-                    copied,
-                ),
-            )
-            self._check_transfer_cancel(cancel_event)
-            if (
-                transferred.exit_code is None
-                or transferred.exit_code != 0
-            ):
-                raise self._direct_command_error(
-                    "直接传输",
-                    transferred,
-                )
-
-            copied_archive = target.stat(target_archive)
-            if (
-                not target.is_regular_file(target_archive)
-                or copied_archive.size != archive_info.size
-            ):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "直接传输完成，但目标压缩包检查失败",
-                )
-
-            task.total_bytes = logical_bytes
-            task.done_bytes = 0
-            task.progress = 0
-            task.speed = 0
-            task.stage = "unpacking"
-            target.mkdir(staging_directory)
-            staging_created = True
-            extracted = self._direct_executor.run(
-                session,
-                job.req.to_info.source,
-                build_extract_directory_command(
-                    target_archive,
-                    staging_directory,
-                    progress=True,
-                ),
-                cancel_event=cancel_event,
-                on_progress=lambda processed: self._set_byte_progress(
-                    task,
-                    processed,
-                ),
-                progress_kind="unpack",
-            )
-            self._check_transfer_cancel(cancel_event)
-            if extracted.exit_code is None or extracted.exit_code != 0:
-                raise self._direct_command_error(
-                    "目标服务器解压",
-                    extracted,
-                )
-
-            if not target.is_directory(staged_path):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "目标服务器解压完成，但目标文件夹检查失败",
-                )
-            extracted_bytes = self._measure_tree(target, staged_path)
-            if extracted_bytes != logical_bytes:
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "目标服务器解压完成，但目标文件夹大小检查失败",
-                )
-            if target.exists(target_path):
-                raise ApiError(
-                    ErrorCode.INTERNAL_ERROR,
-                    "目标已存在同名项目，无法完成目录替换",
-                )
-            target.rename(staged_path, target_path)
-
-            task.done_bytes = 0
-            task.total_bytes = logical_bytes
-            self._set_byte_progress(task, logical_bytes)
-            task.stage = None
-            return logical_bytes
-        finally:
-            if source_archive_created:
-                self._remove_if_exists(source, source_archive)
-            if target_archive_created:
-                self._remove_if_exists(target, target_archive)
-            if staging_created:
-                try:
-                    if target.exists(staging_directory):
-                        self._remove_tree(target, staging_directory)
-                except Exception:
-                    pass
 
     @staticmethod
     def _direct_command_error(
@@ -1543,473 +1452,12 @@ class TransferService:
             for name in backend.listdir(path)
         )
 
-    def prepare_upload(
-        self,
-        session_id: str,
-        source: str,
-        path: str,
-        uploads: list[tuple[str, BinaryIO]],
-        overwrite: bool = False,
-        relative_paths: list[str] | None = None,
-        sizes: list[int | None] | None = None,
-    ) -> UploadJob:
-        target_path = normalize_path(path)
-        if not uploads:
-            raise ApiError(ErrorCode.PATH_INVALID, "未选择上传文件")
-        raw_paths = (
-            relative_paths
-            if relative_paths is not None
-            else [Path(filename).name for filename, _ in uploads]
-        )
-        if len(raw_paths) != len(uploads):
-            raise ApiError(
-                ErrorCode.PATH_INVALID,
-                "上传路径数量与文件数量不一致",
-            )
-        upload_paths = [
-            normalize_upload_path(
-                raw_path,
-                Path(filename).name,
-            )
-            for raw_path, (filename, _) in zip(
-                raw_paths,
-                uploads,
-                strict=True,
-            )
-        ]
-        if sizes is not None and len(sizes) != len(uploads):
-            raise ApiError(
-                ErrorCode.PATH_INVALID,
-                "上传大小数量与文件数量不一致",
-            )
-        upload_sizes = []
-        for index, (_, stream) in enumerate(uploads):
-            size = sizes[index] if sizes is not None else None
-            upload_sizes.append(
-                size
-                if size is not None and size >= 0
-                else self._stream_size(stream)
-            )
-
-        task = self._new_task(
-            session_id,
-            "upload",
-            "copy",
-            upload_paths,
-            total_bytes=sum(upload_sizes),
-        )
-        return UploadJob(
-            session_id=session_id,
-            task_id=task.task_id,
-            source=source,
-            target_path=target_path,
-            uploads=uploads,
-            upload_paths=upload_paths,
-            overwrite=overwrite,
-        )
-
-    def upload(
-        self,
-        session_id: str,
-        session: AuthSession,
-        source: str,
-        path: str,
-        uploads: list[tuple[str, BinaryIO]],
-        overwrite: bool = False,
-        relative_paths: list[str] | None = None,
-        sizes: list[int | None] | None = None,
-    ) -> str:
-        job = self.prepare_upload(
-            session_id,
-            source,
-            path,
-            uploads,
-            overwrite,
-            relative_paths=relative_paths,
-            sizes=sizes,
-        )
-        self.run_upload(session, job)
-        return job.task_id
-
-    def run_upload(self, session: AuthSession, job: UploadJob) -> None:
-        task = self._task_reference(job.session_id, job.task_id)
-        backend: _LocalBackend | _SFTPBackend | None = None
-        try:
-            backend = self._open_backend(job.source, session)
-            if not backend.stat(job.target_path).is_dir:
-                raise ApiError(ErrorCode.PATH_INVALID, "目标路径不是目录")
-
-            task.status = "transferring"
-            failed = 0
-            known_directories = {"/", job.target_path}
-            for index, ((_, stream), relative_path) in enumerate(
-                zip(job.uploads, job.upload_paths, strict=True)
-            ):
-                item = task.items[index]
-                item.status = "transferring"
-                target = join_relative(job.target_path, relative_path)
-                try:
-                    self._ensure_directory(
-                        backend,
-                        posixpath.dirname(target) or "/",
-                        known_directories,
-                    )
-                    if backend.exists(target):
-                        if not job.overwrite:
-                            raise ApiError(
-                                ErrorCode.PATH_INVALID,
-                                "目标文件已存在",
-                            )
-                        self._remove_tree(backend, target)
-                    self._write_stream(
-                        stream,
-                        backend,
-                        target,
-                        on_chunk=lambda written: self._advance_byte_progress(
-                            task,
-                            written,
-                        ),
-                    )
-                    item.status = "success"
-                except Exception as exc:
-                    error = _file_error(exc)
-                    item.status = "failed"
-                    item.error = error.message
-                    failed += 1
-
-            task.status = "failed" if failed else "success"
-            task.finished_at = datetime.now(timezone.utc)
-            if task.total_bytes > 0:
-                task.progress = round(
-                    min(100.0, task.done_bytes / task.total_bytes * 100),
-                    2,
-                )
-            elif task.status == "success":
-                task.progress = 100
-            elapsed = max(
-                (task.finished_at - task.started_at).total_seconds(),
-                0.001,
-            )
-            task.speed = round(task.done_bytes / elapsed, 2)
-        except Exception as exc:
-            error = _file_error(exc)
-            task.status = "failed"
-            task.finished_at = datetime.now(timezone.utc)
-            for item in task.items:
-                if item.status != "success":
-                    item.status = "failed"
-                    item.error = item.error or error.message
-        finally:
-            if backend is not None:
-                backend.close()
-
-    def prepare_chunked_upload(
-        self,
-        session_id: str,
-        session: AuthSession,
-        source: str,
-        path: str,
-        files: list[tuple[str, int]],
-        overwrite: bool = False,
-    ) -> tuple[str, str, int]:
-        target_path = normalize_path(path)
-        if not files:
-            raise ApiError(ErrorCode.PATH_INVALID, "未选择上传文件")
-
-        relative_paths: list[str] = []
-        sizes: list[int] = []
-        seen: set[str] = set()
-        for relative_path, size in files:
-            if size < 0:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传文件大小无效")
-            normalized = normalize_upload_path(
-                relative_path,
-                Path(relative_path).name,
-            )
-            if normalized in seen:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传文件路径重复")
-            seen.add(normalized)
-            relative_paths.append(normalized)
-            sizes.append(size)
-
-        backend = self._open_backend(source, session)
-        try:
-            if not backend.stat(target_path).is_dir:
-                raise ApiError(ErrorCode.PATH_INVALID, "目标路径不是目录")
-        except Exception:
-            backend.close()
-            raise
-
-        total_bytes = sum(sizes)
-        task = self._new_task(
-            session_id,
-            "upload",
-            "copy",
-            relative_paths,
-            total_bytes=total_bytes,
-        )
-        task.status = "transferring"
-        upload_id = f"upload-{token_urlsafe(18)}"
-        upload = ChunkUploadSession(
-            upload_id=upload_id,
-            session_id=session_id,
-            task_id=task.task_id,
-            source=source,
-            target_path=target_path,
-            relative_paths=relative_paths,
-            sizes=sizes,
-            overwrite=overwrite,
-            backend=backend,
-            offsets=[0 for _ in sizes],
-            created_files=[False for _ in sizes],
-            writers=[None for _ in sizes],
-            known_directories={"/", target_path},
-        )
-        with self._lock:
-            self._uploads[upload_id] = upload
-            self._trim_completed_uploads()
-        return upload_id, task.task_id, total_bytes
-
-    def write_upload_chunk(
-        self,
-        upload_id: str,
-        session_id: str,
-        file_index: int,
-        offset: int,
-        data: bytes,
-        session: AuthSession,
-    ) -> TransferTask:
-        with self._lock:
-            upload = self._uploads.get(upload_id)
-        if upload is None or upload.session_id != session_id:
-            raise ApiError(ErrorCode.PATH_NOT_FOUND, "上传任务不存在")
-
-        with upload.lock:
-            task = self._task_reference(session_id, upload.task_id)
-            if upload.completed:
-                return task
-            if upload.cancelled:
-                raise ApiError(ErrorCode.TASK_CANCELLED, "上传已取消")
-            if file_index < 0 or file_index >= len(upload.sizes):
-                raise ApiError(ErrorCode.PATH_INVALID, "上传文件索引无效")
-            if len(data) > MAX_UPLOAD_CHUNK_BYTES:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传分块过大")
-
-            file_size = upload.sizes[file_index]
-            next_offset = upload.offsets[file_index]
-            end_offset = offset + len(data)
-            if offset < 0 or end_offset > file_size:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传分块范围无效")
-            if offset < next_offset:
-                if end_offset <= next_offset:
-                    return task
-                raise ApiError(ErrorCode.PATH_INVALID, "上传分块范围重叠")
-            if offset != next_offset:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传分块不连续")
-            if file_size > 0 and not data:
-                raise ApiError(ErrorCode.PATH_INVALID, "上传分块不能为空")
-
-            backend = upload.backend or self._open_backend(
-                upload.source,
-                session,
-            )
-            upload.backend = backend
-            target = join_relative(
-                upload.target_path,
-                upload.relative_paths[file_index],
-            )
-            writer = upload.writers[file_index]
-            try:
-                if writer is None:
-                    if not upload.created_files[file_index]:
-                        self._ensure_directory(
-                            backend,
-                            posixpath.dirname(target) or "/",
-                            upload.known_directories,
-                        )
-                        if backend.exists(target):
-                            if not upload.overwrite:
-                                raise ApiError(
-                                    ErrorCode.PATH_INVALID,
-                                    "目标文件已存在",
-                                )
-                            self._remove_tree(backend, target)
-                    writer = backend.open_write_at(target, offset)
-                    upload.writers[file_index] = writer
-                    upload.created_files[file_index] = True
-                else:
-                    writer.seek(offset)
-                self._write_bytes(writer, data)
-                self._flush_writer(writer)
-            except Exception as exc:
-                error = _file_error(exc)
-                self._reset_upload_backend(upload, session)
-                raise error from None
-
-            upload.offsets[file_index] = end_offset
-            task.items[file_index].status = "transferring"
-            self._advance_byte_progress(task, len(data))
-
-            if end_offset == file_size:
-                task.items[file_index].status = "success"
-                self._close_upload_writer(upload, file_index)
-            if all(upload.created_files) and all(
-                current == expected
-                for current, expected in zip(
-                    upload.offsets,
-                    upload.sizes,
-                    strict=True,
-                )
-            ):
-                task.status = "success"
-                task.finished_at = datetime.now(timezone.utc)
-                if task.total_bytes == 0:
-                    task.progress = 100
-                upload.completed = True
-                self._close_upload_writers(upload)
-                if upload.backend is not None:
-                    upload.backend.close()
-                    upload.backend = None
-            return task
-
-    def cancel_upload(
-        self,
-        upload_id: str,
-        session_id: str,
-        session: AuthSession,
-    ) -> TransferTask:
-        with self._lock:
-            upload = self._uploads.get(upload_id)
-        if upload is None or upload.session_id != session_id:
-            raise ApiError(ErrorCode.PATH_NOT_FOUND, "上传任务不存在")
-
-        with upload.lock:
-            task = self._task_reference(session_id, upload.task_id)
-            if upload.completed or upload.cancelled:
-                return task
-
-            self._close_upload_writers(upload)
-            backend = upload.backend
-            if backend is None:
-                try:
-                    backend = self._open_backend(upload.source, session)
-                except Exception:
-                    backend = None
-            if backend is not None:
-                for file_index, created in enumerate(
-                    upload.created_files
-                ):
-                    if not created:
-                        continue
-                    target = join_relative(
-                        upload.target_path,
-                        upload.relative_paths[file_index],
-                    )
-                    try:
-                        if backend.exists(target):
-                            self._remove_tree(backend, target)
-                    except Exception:
-                        pass
-                try:
-                    backend.close()
-                except Exception:
-                    pass
-            upload.backend = None
-            upload.cancelled = True
-            task.status = "cancelled"
-            task.finished_at = datetime.now(timezone.utc)
-            for item in task.items:
-                item.status = "cancelled"
-                item.error = "上传已取消"
-            return task
-
-    def _close_upload_writer(
-        self,
-        upload: ChunkUploadSession,
-        file_index: int,
-    ) -> None:
-        writer = upload.writers[file_index]
-        upload.writers[file_index] = None
-        if writer is None:
-            return
-        try:
-            writer.close()
-        except Exception:
-            pass
-
-    def _close_upload_writers(self, upload: ChunkUploadSession) -> None:
-        for index in range(len(upload.writers)):
-            self._close_upload_writer(upload, index)
-
-    def _reset_upload_backend(
-        self,
-        upload: ChunkUploadSession,
-        session: AuthSession,
-    ) -> None:
-        self._close_upload_writers(upload)
-        if upload.backend is not None:
-            try:
-                upload.backend.close()
-            except Exception:
-                pass
-            upload.backend = None
-        try:
-            upload.backend = self._open_backend(upload.source, session)
-        except Exception:
-            upload.backend = None
-
-    def _write_bytes(self, writer: BinaryIO, data: bytes) -> None:
-        if not data:
-            return
-        written = writer.write(data)
-        if written is None or written == len(data):
-            return
-        position = written
-        while position < len(data):
-            count = writer.write(data[position:])
-            if count is None or count <= 0:
-                raise OSError("failed to write upload chunk")
-            position += count
-
-    def _flush_writer(self, writer: BinaryIO) -> None:
-        writer.flush()
-        sftp = getattr(writer, "sftp", None)
-        if (
-            not getattr(writer, "pipelined", False)
-            or sftp is None
-            or not hasattr(sftp, "_finish_responses")
-        ):
-            return
-        sftp._finish_responses(writer)
-        check_exception = getattr(writer, "_check_exception", None)
-        if check_exception is not None:
-            check_exception()
-
-    def _trim_completed_uploads(self) -> None:
-        if len(self._uploads) <= 100:
-            return
-        for upload_id, upload in list(self._uploads.items()):
-            if len(self._uploads) <= 100:
-                break
-            if not upload.completed and not upload.cancelled:
-                continue
-            self._uploads.pop(upload_id, None)
-            if upload.backend is not None:
-                upload.backend.close()
-
     def _task_reference(self, session_id: str, task_id: str) -> TransferTask:
         with self._lock:
             stored = self._tasks.get(task_id)
         if stored is None or stored[0] != session_id:
             raise ApiError(ErrorCode.PATH_NOT_FOUND, "传输任务不存在")
         return stored[1]
-
-    def _stream_size(self, stream: BinaryIO) -> int:
-        position = stream.tell()
-        stream.seek(0, os.SEEK_END)
-        size = stream.tell()
-        stream.seek(position)
-        return max(0, size)
 
     def _advance_byte_progress(
         self,
@@ -2018,8 +1466,8 @@ class TransferService:
     ) -> None:
         self._set_byte_progress(task, task.done_bytes + written)
 
-    @staticmethod
     def _set_byte_progress(
+        self,
         task: TransferTask,
         copied: int,
     ) -> None:
@@ -2039,101 +1487,68 @@ class TransferService:
             0.001,
         )
         task.speed = round(task.done_bytes / elapsed, 2)
+        now = time.monotonic()
+        with self._lock:
+            last_saved = self._progress_saved_at.get(task.task_id, 0.0)
+            should_save = now - last_saved >= 0.5
+            if should_save:
+                self._progress_saved_at[task.task_id] = now
+        if should_save:
+            self._persist_task(task, force=True)
 
-    def _ensure_directory(
+    def _get_journal(self) -> TransferJournal | None:
+        if self._journal is not None:
+            return self._journal
+        if self._journal_path is None:
+            return None
+        with self._lock:
+            if self._journal is None:
+                self._journal = TransferJournal(self._journal_path)
+        return self._journal
+
+    def _persist_task(
         self,
-        backend: _LocalBackend | _SFTPBackend,
-        path: str,
-        known: set[str],
+        task: TransferTask,
+        *,
+        force: bool = False,
     ) -> None:
-        if path in known:
+        with self._lock:
+            context = self._journal_context.get(task.task_id)
+        if context is None:
             return
-        parent = posixpath.dirname(path) or "/"
-        self._ensure_directory(backend, parent, known)
-        if backend.exists(path):
-            if not backend.stat(path).is_dir:
-                raise ApiError(ErrorCode.PATH_INVALID, "目标路径不是目录")
-        else:
-            backend.mkdir(path)
-        known.add(path)
+        owner, job = context
+        if job.req.type != "server_copy":
+            return
+        journal = self._get_journal()
+        if journal is None:
+            return
+        if not force:
+            with self._lock:
+                last_saved = self._progress_saved_at.get(
+                    task.task_id,
+                    0.0,
+                )
+                now = time.monotonic()
+                if now - last_saved < 0.5:
+                    return
+                self._progress_saved_at[task.task_id] = now
+        journal.save(
+            JournaledTransfer(
+                task_id=task.task_id,
+                session_id=job.session_id,
+                owner_key=owner,
+                request_json=job.req.model_dump_json(by_alias=True),
+                from_path=job.from_path,
+                to_path=job.to_path,
+                names_json=encode_transfer_names(job.names),
+                task_json=task.model_dump_json(),
+                status=task.status,
+                updated_at=time.time(),
+            )
+        )
 
     def get_task(self, session_id: str, task_id: str) -> TransferTask:
-        with self._lock:
-            stored = self._tasks.get(task_id)
-        if stored is None or stored[0] != session_id:
-            raise ApiError(ErrorCode.PATH_NOT_FOUND, "传输任务不存在")
-        return stored[1]
-
-    def prepare_download(
-        self,
-        session: AuthSession,
-        source: str,
-        path: str,
-        names: list[str],
-    ) -> DownloadArtifact:
-        base = normalize_path(path)
-        names = list(dict.fromkeys(names))
-        if not names:
-            raise ApiError(ErrorCode.PATH_INVALID, "未选择下载文件")
-        for name in names:
-            validate_name(name)
-
-        backend = self._open_backend(source, session)
-        try:
-            source_paths = [join_path(base, name) for name in names]
-            infos = [backend.stat(item) for item in source_paths]
-            if len(names) == 1 and not infos[0].is_dir:
-                suffix = Path(names[0]).suffix
-                handle = tempfile.NamedTemporaryFile(
-                    prefix="opsdeck-download-",
-                    suffix=suffix,
-                    delete=False,
-                )
-                with handle:
-                    with backend.open_read(source_paths[0]) as stream:
-                        shutil.copyfileobj(stream, handle, CHUNK_SIZE)
-                media_type = (
-                    mimetypes.guess_type(names[0])[0]
-                    or "application/octet-stream"
-                )
-                return DownloadArtifact(
-                    Path(handle.name),
-                    names[0],
-                    media_type,
-                )
-
-            archive_name = (
-                f"{names[0]}.zip"
-                if len(names) == 1
-                else "opsdeck-files.zip"
-            )
-            handle = tempfile.NamedTemporaryFile(
-                prefix="opsdeck-download-",
-                suffix=".zip",
-                delete=False,
-            )
-            handle.close()
-            with zipfile.ZipFile(handle.name, "w", zipfile.ZIP_DEFLATED) as archive:
-                for name, source_path, info in zip(
-                    names,
-                    source_paths,
-                    infos,
-                    strict=True,
-                ):
-                    self._write_to_archive(
-                        backend,
-                        source_path,
-                        name,
-                        info,
-                        archive,
-                    )
-            return DownloadArtifact(
-                Path(handle.name),
-                archive_name,
-                "application/zip",
-            )
-        finally:
-            backend.close()
+        return self._task_reference(session_id, task_id)
 
     def _new_task(
         self,
@@ -2279,22 +1694,6 @@ class TransferService:
                     pass
             raise
 
-    def _write_stream(
-        self,
-        source: BinaryIO,
-        target_backend: _LocalBackend | _SFTPBackend,
-        target_path: str,
-        on_chunk: Callable[[int], None] | None = None,
-    ) -> int:
-        written = 0
-        with target_backend.open_write(target_path) as writer:
-            while chunk := source.read(CHUNK_SIZE):
-                writer.write(chunk)
-                written += len(chunk)
-                if on_chunk is not None:
-                    on_chunk(len(chunk))
-        return written
-
     def _remove_tree(
         self,
         backend: _LocalBackend | _SFTPBackend,
@@ -2308,30 +1707,14 @@ class TransferService:
         else:
             backend.remove(path)
 
-    def _write_to_archive(
-        self,
-        backend: _LocalBackend | _SFTPBackend,
-        source_path: str,
-        archive_path: str,
-        info: FileInfo,
-        archive: zipfile.ZipFile,
-    ) -> None:
-        if info.is_dir:
-            archive.writestr(f"{archive_path.rstrip('/')}/", b"")
-            for name in backend.listdir(source_path):
-                child_path = join_path(source_path, name)
-                self._write_to_archive(
-                    backend,
-                    child_path,
-                    f"{archive_path.rstrip('/')}/{name}",
-                    backend.stat(child_path),
-                    archive,
-                )
-            return
 
-        with backend.open_read(source_path) as reader:
-            with archive.open(archive_path, "w") as writer:
-                shutil.copyfileobj(reader, writer, CHUNK_SIZE)
-
-
-transfer_service = TransferService()
+DEFAULT_TRANSFER_DATA_DIR = (
+    Path(__file__).resolve().parents[2] / "data"
+)
+transfer_data_dir = Path(
+    os.getenv("OPSDECK_DATA_DIR", str(DEFAULT_TRANSFER_DATA_DIR))
+)
+transfer_service = TransferService(
+    journal_path=transfer_data_dir / "transfer_jobs.db",
+    worker_count=2,
+)

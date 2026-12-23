@@ -23,27 +23,28 @@ OpsDeck 是一个运行在浏览器中的轻量运维工作台。登录主服务
 
 | 能力 | 当前实现 |
 | --- | --- |
-| 登录与会话 | SSH 密码或私钥登录，后端维护会话及服务器连接池 |
-| 服务器管理 | 添加、测试、刷新、重连和删除服务器 |
-| 固定服务器 | SQLite 持久化，独立凭据使用 Fernet 加密，登录后自动连接 |
-| 文件管理 | 双栏浏览后端本机与远端 SFTP，支持新建目录和删除文件 |
-| 文件传输 | 上传、下载、本地复制、跨服务器复制与移动 |
+| 登录与会话 | SSH 密码或私钥登录，首次信任固定主机公钥（TOFU，`host_keys.db`），后端维护会话与连接池 |
+| 服务器管理 | 添加、测试、刷新、重连和删除服务器，连接时自动配置服务器互传网格与直传端 |
+| 固定服务器 | SQLite 持久化，独立凭据使用 Fernet 加密，登录后自动连接并在断线后每 15 秒巡检恢复 |
+| 文件管理 | 双栏浏览后端本机与远端 SFTP（列表/平铺视图）、新建目录、重命名、回收站、后台异步 ZIP 压缩/解压 |
+| 文件传输 | 浏览器直传上传（分片、SHA-256 校验、暂停/恢复）、浏览器原生可续传下载（进度/速度/耗时/剩余时间/停止）、服务器内/跨服 `rsync` 同盘暂存发布与本地复制/移动 |
 | Web 终端 | 基于 WebSocket 与 SSH PTY，多终端共享服务器连接 |
-| 批量执行 | 选择多台服务器和多个 Bash 文件，任务异步执行并轮询结果 |
+| 批量执行 | 选择多台服务器与命令/多 Bash 文件，通过标记协议与 SSE 流式获取执行状态 |
 
 ## 系统架构
 
 ```mermaid
 flowchart LR
-    Browser["React 工作台"] --> API["FastAPI / REST API"]
+    Browser["React 工作台"] --> API["FastAPI / REST API + SSE"]
     Browser <--> WS["WebSocket /ws/terminal"]
-    API --> Pool["Paramiko SSH 连接池"]
+    Browser -- "HTTPS 分片直传 / 下载" --> Agent["目标端 opsdeck-upload-agent"]
+    API --> Pool["Paramiko SSH 连接池 (TOFU 校验)"]
     WS --> Pool
-    Pool --> Servers["目标 Linux 服务器"]
+    Pool --> Servers["目标 Linux 服务器 / Agent 控制面"]
     API --> Config["SQLite + Fernet"]
 ```
 
-浏览器不直接连接目标服务器。所有 SSH、SFTP 和终端通道均由后端建立，前端只携带 `sessionId` 和 `serverId` 调用接口。
+控制指令、目录操作和终端通道由后端经 Paramiko SSH/SFTP 承载；浏览器大文件上传/下载直接连接目标服务器的 `opsdeck-upload-agent`，跨服务器传输通过目标端之间的 `rsync over SSH` 网格直连，不再经由后端中转。浏览器下载使用一次性表单票据换取 `HttpOnly` Cookie，并交给下载管理器流式落盘；页面通过后端控制通道读取目标端发送进度并支持停止下载，不把文件内容重新聚合进页面内存。服务器复制先写入目标目录内的同文件系统隐藏暂存区，完成校验后再重命名发布。
 
 ## 技术栈
 
@@ -115,6 +116,7 @@ npm run dev
 backend/data/
 ├── host_keys.db
 ├── servers.db
+├── transfer_jobs.db
 └── credential.key
 ```
 
@@ -133,11 +135,14 @@ server_manage/
 │   └── requirements.txt
 ├── frontend/
 │   ├── src/
-│   │   ├── api/           # 后端请求封装
-│   │   ├── components/    # 登录页、工作台、终端等界面
-│   │   └── types/         # TypeScript 类型
+│   │   ├── api/           # 后端 REST/SSE/直传请求封装与 SHA-256
+│   │   ├── components/    # 登录页、工作台、文件面板、传输抽屉、终端与弹窗组件
+│   │   ├── hooks/         # 传输队列与异步任务状态 Hook
+│   │   ├── types/         # TypeScript 类型定义
+│   │   └── utils/         # 格式化、路径校验与服务器标签工具
 │   └── package.json
-└── docs/                  # 契约与交付资料
+├── deploy/                # Nginx、systemd 与目标端 opsdeck-upload-agent
+└── docs/                  # 契约、架构分析与交付资料
 ```
 
 ## 接口概览
@@ -158,8 +163,8 @@ server_manage/
 当前自动化验证结果：
 
 ```text
-后端：36 项 unittest 全部通过
-前端：TypeScript 静态检查通过
+后端：118 项 unittest 全部通过
+前端：TypeScript 静态检查、4 项工具测试与生产构建通过
 ```
 
 复现命令：
@@ -178,19 +183,15 @@ npx tsc --noEmit
 
 ## 已知限制
 
-- 登录会话、传输任务和批量执行记录主要保存在进程内存，后端重启后会丢失。
-- 传输接口在复制完成后才返回，进度按文件完成数计算，不是按字节实时更新。
-- 大文件上传不支持分块、断点续传、暂停或取消，也没有最终哈希校验。
-- 批量执行是异步任务，但前端当前使用 300 ms 轮询；后端 SSE 尚未接入界面。
-- 递归目录删除尚未实现，界面的 `recursive` 参数不能完成该能力。
+- 登录会话与批量执行记录保存在进程内存。已开始的浏览器上传持久化在目标端 `state.sqlite3`；服务器复制的恢复记录保存在后端 `transfer_jobs.db`，后端重启后需以同一主服务器端点重新登录才能恢复未完成任务。普通 `local_copy` 不进入恢复队列。
+- 递归硬删除目录需显式开启 `recursive`，常规删除操作默认将文件移入 `.opsdeck-trash` 回收站。
 - 操作日志目前保存在前端内存，刷新页面后不会保留。
-- SSH 主机密钥使用自动接受策略；WebSocket 会话令牌位于查询参数中。
 
 ## 安全说明
 
-固定服务器凭据会加密保存，但 `servers.db` 和 `credential.key` 默认位于同一数据目录。请限制后端与数据目录的访问权限，不要把这两个文件提交到公开仓库。
+固定服务器凭据使用 Fernet 加密保存，但 `servers.db` 和 `credential.key` 默认位于同一数据目录，请限制后端与数据目录的访问权限，且切勿提交到公开仓库。主机公钥采用首次信任（TOFU）固定在 `host_keys.db` 中，防止后续中间人密钥变更。
 
-当前版本适合演示、内部验证和受控环境使用。正式部署前，应补充会话持久化、大文件恢复、文件完整性校验、SSH 主机身份校验和服务端操作审计。
+当前版本适合演示、内部验证和受控环境使用。浏览器下载和服务端复制已覆盖中断续取，但真实公网抖动、代理超时与超长下载仍应按 [测试分解](测试分解.md) 做 L3 真机验收；正式部署前还应补服务端操作审计。
 
 <!--
 ## 界面预览

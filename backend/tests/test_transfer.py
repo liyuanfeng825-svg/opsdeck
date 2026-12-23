@@ -1,10 +1,10 @@
-import io
 import shlex
 import shutil
 import stat
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -25,7 +25,8 @@ from app.services import (
     transfer_service,
 )
 from app.services.remote_commands import RemoteCommandResult
-from app.services.transfer_routes import DirectTransferReadiness
+from app.services.transfer_capabilities import DirectTransferReadiness
+from app.services.transfer_journal import TransferJournal
 from app.services.transfers import CHUNK_SIZE, TransferService
 
 
@@ -154,8 +155,30 @@ class TransferApiTests(unittest.TestCase):
             self.root,
         )
         self.local_patch.start()
+        self.journal = TransferJournal(self.root / "transfer_jobs.db")
+        self.journal_patch = patch.object(
+            transfer_service,
+            "_journal",
+            self.journal,
+        )
+        self.journal_path_patch = patch.object(
+            transfer_service,
+            "_journal_path",
+            None,
+        )
+        self.detacher_patch = patch.object(
+            transfer_service,
+            "_session_detacher",
+            lambda session, _server_ids: session,
+        )
+        self.journal_patch.start()
+        self.journal_path_patch.start()
+        self.detacher_patch.start()
 
     def tearDown(self) -> None:
+        self.detacher_patch.stop()
+        self.journal_path_patch.stop()
+        self.journal_patch.stop()
         self.local_patch.stop()
         self.client.close()
         session_store.close_all()
@@ -168,6 +191,97 @@ class TransferApiTests(unittest.TestCase):
         )
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["data"]
+
+    def _completed_task(self, task_id: str) -> dict:
+        deadline = time.monotonic() + 5
+        while True:
+            data = self._task(task_id)
+            if data["status"] in {"success", "failed", "cancelled"}:
+                transfer_service._queue.join()
+                return data
+            if time.monotonic() >= deadline:
+                self.fail(f"transfer task did not finish: {data}")
+            time.sleep(0.01)
+
+    def _add_direct_secondary(
+        self,
+        server_id: str,
+        root_name: str,
+    ) -> tuple[ServerInfo, Path]:
+        secondary_root = self.root / root_name
+        secondary_root.mkdir()
+        secondary = self.session.add_server(
+            ServerInfo(
+                id=server_id,
+                name=server_id,
+                host="127.0.0.2",
+                port=2222,
+                user="receiver",
+                status="connected",
+            ),
+            TransferFakeConnection(
+                TransferFakeSFTP(secondary_root)
+            ),  # type: ignore[arg-type]
+            SSHCredentials(auth_type="password", password="test-password"),
+        ).server
+        return secondary, secondary_root
+
+    def _journal_direct_copy_service(
+        self,
+        secondary_root: Path,
+        *,
+        session_detacher=None,
+        space_probe=None,
+    ) -> TransferService:
+        def execute_command(command: str, **kwargs) -> RemoteCommandResult:
+            arguments = shlex.split(command)
+            destination = arguments[-1].split(":", 1)[1]
+            staging = secondary_root / destination.lstrip("/")
+            staging.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                self.remote_root / "app.log",
+                staging / "app.log",
+            )
+            on_progress = kwargs.get("on_progress")
+            if on_progress is not None:
+                on_progress(len("remote"))
+            return RemoteCommandResult(0)
+
+        return TransferService(
+            local_root=self.root,
+            direct_probe=lambda *args: DirectTransferReadiness(
+                source_has_rsync=True,
+                target_has_rsync=True,
+                source_can_reach_target=True,
+                credentials_ready=True,
+            ),
+            direct_executor=RecordingDirectExecutor(
+                command_action=execute_command
+            ),  # type: ignore[arg-type]
+            space_probe=space_probe,
+            journal=self.journal,
+            session_detacher=session_detacher,
+        )
+
+    def _server_copy_request(
+        self,
+        target_id: str,
+        *,
+        overwrite: bool = False,
+    ) -> TransferReq:
+        return TransferReq(
+            type="server_copy",
+            overwrite=overwrite,
+            from_info=TransferEndpoint(
+                source="srv-main",
+                path="/",
+                paths=["app.log"],
+            ),
+            to_info=TransferEndpoint(
+                source=target_id,
+                path="/",
+            ),
+        )
 
     def test_local_copy_and_move_files_and_directories(self) -> None:
         source = self.root / "source"
@@ -197,7 +311,7 @@ class TransferApiTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(copied.status_code, 200, copied.text)
-        copied_task = self._task(copied.json()["data"]["taskId"])
+        copied_task = self._completed_task(copied.json()["data"]["taskId"])
         self.assertEqual(copied_task["status"], "success")
         self.assertEqual((target / "app.log").read_text(), "copy")
         self.assertEqual(
@@ -221,391 +335,13 @@ class TransferApiTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(moved_response.status_code, 200, moved_response.text)
-        moved_task = self._task(moved_response.json()["data"]["taskId"])
+        moved_task = self._completed_task(
+            moved_response.json()["data"]["taskId"]
+        )
         self.assertEqual(moved_task["status"], "success")
         self.assertEqual(moved_task["operation"], "move")
         self.assertTrue((moved / "app.log").exists())
         self.assertFalse((source / "app.log").exists())
-
-    @unittest.skip("旧 multipart 中转入口已停用，仅保留下层代码")
-    def test_upload_uses_multipart_and_reports_task_result(self) -> None:
-        upload_dir = self.root / "uploads"
-        upload_dir.mkdir()
-
-        response = self.client.post(
-            "/api/transfer/upload",
-            data={"to_source": "local", "to_path": "/uploads"},
-            files=[
-                ("files", ("first.txt", b"first", "text/plain")),
-                ("files", ("second.log", b"second", "text/plain")),
-            ],
-            headers=self.headers,
-        )
-
-        self.assertEqual(response.status_code, 200, response.text)
-        task = self._task(response.json()["data"]["taskId"])
-        self.assertEqual(task["status"], "success")
-        self.assertEqual(task["type"], "upload")
-        self.assertEqual(task["totalBytes"], len(b"first") + len(b"second"))
-        self.assertEqual(task["doneBytes"], len(b"first") + len(b"second"))
-        self.assertEqual(task["progress"], 100)
-        self.assertEqual(
-            (upload_dir / "first.txt").read_bytes(),
-            b"first",
-        )
-        self.assertEqual(
-            (upload_dir / "second.log").read_bytes(),
-            b"second",
-        )
-
-    def test_upload_reports_written_bytes_while_task_is_running(self) -> None:
-        upload_dir = self.root / "uploads-progress"
-        upload_dir.mkdir()
-        payload = b"a" * CHUNK_SIZE + b"b" * CHUNK_SIZE + b"tail"
-        second_read = threading.Event()
-        release = threading.Event()
-
-        class PausingStream(io.BytesIO):
-            def __init__(self, data: bytes) -> None:
-                super().__init__(data)
-                self.reads = 0
-
-            def read(self, size: int = -1) -> bytes:
-                self.reads += 1
-                if self.reads > 1:
-                    second_read.set()
-                    release.wait(timeout=2)
-                return super().read(size)
-
-        job = transfer_service.prepare_upload(
-            self.session.session_id,
-            "local",
-            "/uploads-progress",
-            [("progress.bin", PausingStream(payload))],
-            sizes=[len(payload)],
-        )
-        thread = threading.Thread(
-            target=transfer_service.run_upload,
-            args=(self.session, job),
-        )
-        thread.start()
-        try:
-            self.assertTrue(second_read.wait(timeout=2))
-            running = self._task(job.task_id)
-            self.assertEqual(running["status"], "transferring")
-            self.assertEqual(running["totalBytes"], len(payload))
-            self.assertEqual(running["doneBytes"], CHUNK_SIZE)
-            self.assertGreater(running["progress"], 0)
-            self.assertLess(running["progress"], 100)
-        finally:
-            release.set()
-            thread.join(timeout=2)
-
-        self.assertFalse(thread.is_alive())
-        completed = self._task(job.task_id)
-        self.assertEqual(completed["status"], "success")
-        self.assertEqual(completed["doneBytes"], len(payload))
-        self.assertEqual(completed["totalBytes"], len(payload))
-        self.assertEqual(completed["progress"], 100)
-        self.assertEqual(
-            (upload_dir / "progress.bin").read_bytes(),
-            payload,
-        )
-
-    @unittest.skip("旧 SFTP 分片上传入口已停用，仅保留下层代码")
-    def test_chunked_folder_upload_reports_bytes_and_retries_safely(
-        self,
-    ) -> None:
-        upload_dir = self.root / "chunked"
-        upload_dir.mkdir()
-        first = b"first-part-"
-        second = b"second-part"
-        content = first + second
-        init = self.client.post(
-            "/api/transfer/upload/init",
-            json={
-                "toSource": "local",
-                "toPath": "/chunked",
-                "overwrite": False,
-                "files": [
-                    {"relativePath": "bundle/data.bin", "size": len(content)},
-                    {"relativePath": "bundle/empty.txt", "size": 0},
-                ],
-            },
-            headers=self.headers,
-        )
-        self.assertEqual(init.status_code, 200, init.text)
-        initial = init.json()["data"]
-        upload_id = initial["uploadId"]
-        self.assertEqual(initial["totalBytes"], len(content))
-
-        url = f"/api/transfer/upload/{upload_id}/chunk"
-        chunk = self.client.post(
-            f"{url}?file_index=0&offset=0",
-            content=first,
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(chunk.status_code, 200, chunk.text)
-        running = chunk.json()["data"]
-        self.assertEqual(running["status"], "transferring")
-        self.assertEqual(running["doneBytes"], len(first))
-        self.assertEqual(running["totalBytes"], len(content))
-
-        retried = self.client.post(
-            f"{url}?file_index=0&offset=0",
-            content=first,
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(retried.status_code, 200, retried.text)
-        self.assertEqual(retried.json()["data"]["doneBytes"], len(first))
-
-        gap = self.client.post(
-            f"{url}?file_index=0&offset={len(content)}",
-            content=b"x",
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(gap.status_code, 400)
-        self.assertEqual(gap.json()["code"], 3002)
-
-        finished_file = self.client.post(
-            f"{url}?file_index=0&offset={len(first)}",
-            content=second,
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(finished_file.status_code, 200, finished_file.text)
-        self.assertEqual(
-            finished_file.json()["data"]["items"][0]["status"],
-            "success",
-        )
-
-        empty_file = self.client.post(
-            f"{url}?file_index=1&offset=0",
-            content=b"",
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(empty_file.status_code, 200, empty_file.text)
-        completed = empty_file.json()["data"]
-        self.assertEqual(completed["status"], "success")
-        self.assertEqual(completed["doneBytes"], len(content))
-        self.assertEqual(completed["progress"], 100)
-        self.assertEqual(
-            (upload_dir / "bundle" / "data.bin").read_bytes(),
-            content,
-        )
-        self.assertEqual(
-            (upload_dir / "bundle" / "empty.txt").read_bytes(),
-            b"",
-        )
-
-        incoming = self.remote_root / "chunked-remote"
-        incoming.mkdir()
-        remote_init = self.client.post(
-            "/api/transfer/upload/init",
-            json={
-                "toSource": "srv-main",
-                "toPath": "/chunked-remote",
-                "files": [{"relativePath": "nested/a.bin", "size": 5}],
-            },
-            headers=self.headers,
-        ).json()["data"]
-        remote_url = (
-            f"/api/transfer/upload/{remote_init['uploadId']}/chunk"
-        )
-        self.connection.sftp.opens.clear()
-        for offset, chunk_data in [(0, b"he"), (2, b"llo")]:
-            response = self.client.post(
-                f"{remote_url}?file_index=0&offset={offset}",
-                content=chunk_data,
-                headers={
-                    **self.headers,
-                    "Content-Type": "application/octet-stream",
-                },
-            )
-            self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.json()["data"]["status"], "success")
-        self.assertEqual(
-            (incoming / "nested" / "a.bin").read_bytes(),
-            b"hello",
-        )
-        self.assertEqual(
-            self.connection.sftp.opens,
-            [("/chunked-remote/nested/a.bin", "wb")],
-        )
-
-    @unittest.skip("旧 SFTP 分片上传入口已停用，仅保留下层代码")
-    def test_cancelled_chunked_upload_cleans_partial_files(self) -> None:
-        upload_dir = self.root / "cancel-upload"
-        upload_dir.mkdir()
-        init = self.client.post(
-            "/api/transfer/upload/init",
-            json={
-                "toSource": "local",
-                "toPath": "/cancel-upload",
-                "files": [{"relativePath": "nested/data.bin", "size": 10}],
-            },
-            headers=self.headers,
-        ).json()["data"]
-        upload_id = init["uploadId"]
-        url = f"/api/transfer/upload/{upload_id}/chunk"
-        chunk = self.client.post(
-            f"{url}?file_index=0&offset=0",
-            content=b"12345",
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(chunk.status_code, 200, chunk.text)
-        partial = upload_dir / "nested" / "data.bin"
-        self.assertEqual(partial.read_bytes(), b"12345")
-
-        cancelled = self.client.post(
-            f"/api/transfer/upload/{upload_id}/cancel",
-            headers=self.headers,
-        )
-        self.assertEqual(cancelled.status_code, 200, cancelled.text)
-        task = cancelled.json()["data"]
-        self.assertEqual(task["status"], "cancelled")
-        self.assertFalse(partial.exists())
-
-        after_cancel = self.client.post(
-            f"{url}?file_index=0&offset=5",
-            content=b"67890",
-            headers={
-                **self.headers,
-                "Content-Type": "application/octet-stream",
-            },
-        )
-        self.assertEqual(after_cancel.status_code, 400)
-        self.assertEqual(after_cancel.json()["code"], 4001)
-
-    @unittest.skip("旧 multipart 中转入口已停用，仅保留下层代码")
-    def test_folder_upload_preserves_nested_paths_locally_and_over_sftp(
-        self,
-    ) -> None:
-        upload_dir = self.root / "uploads"
-        upload_dir.mkdir()
-        response = self.client.post(
-            "/api/transfer/upload",
-            data={
-                "to_source": "local",
-                "to_path": "/uploads",
-                "relative_paths": [
-                    "release/docs/readme.txt",
-                    "release/bin/run.sh",
-                    "root.txt",
-                ],
-            },
-            files=[
-                ("files", ("readme.txt", b"guide", "text/plain")),
-                ("files", ("run.sh", b"#!/bin/sh\n", "text/plain")),
-                ("files", ("root.txt", b"root", "text/plain")),
-            ],
-            headers=self.headers,
-        )
-
-        self.assertEqual(response.status_code, 200, response.text)
-        task = self._task(response.json()["data"]["taskId"])
-        self.assertEqual(task["status"], "success")
-        self.assertEqual(
-            [item["name"] for item in task["items"]],
-            [
-                "release/docs/readme.txt",
-                "release/bin/run.sh",
-                "root.txt",
-            ],
-        )
-        self.assertEqual(
-            (upload_dir / "release" / "docs" / "readme.txt").read_bytes(),
-            b"guide",
-        )
-        self.assertEqual(
-            (upload_dir / "release" / "bin" / "run.sh").read_bytes(),
-            b"#!/bin/sh\n",
-        )
-        self.assertEqual((upload_dir / "root.txt").read_bytes(), b"root")
-
-        incoming = self.remote_root / "incoming"
-        incoming.mkdir()
-        remote_response = self.client.post(
-            "/api/transfer/upload",
-            data={
-                "to_source": "srv-main",
-                "to_path": "/incoming",
-                "relative_paths": ["bundle/lib/config.toml"],
-            },
-            files=[
-                ("files", ("config.toml", b"enabled = true\n", "text/plain")),
-            ],
-            headers=self.headers,
-        )
-        self.assertEqual(
-            remote_response.status_code,
-            200,
-            remote_response.text,
-        )
-        remote_task = self._task(remote_response.json()["data"]["taskId"])
-        self.assertEqual(remote_task["status"], "success")
-        self.assertEqual(
-            (incoming / "bundle" / "lib" / "config.toml").read_bytes(),
-            b"enabled = true\n",
-        )
-
-    @unittest.skip("旧 multipart 中转入口已停用，仅保留下层代码")
-    def test_folder_upload_rejects_path_traversal(self) -> None:
-        upload_dir = self.root / "uploads"
-        upload_dir.mkdir()
-        response = self.client.post(
-            "/api/transfer/upload",
-            data={
-                "to_source": "local",
-                "to_path": "/uploads",
-                "relative_paths": ["../escape.txt"],
-            },
-            files=[("files", ("escape.txt", b"bad", "text/plain"))],
-            headers=self.headers,
-        )
-        self.assertEqual(response.status_code, 400)
-        self.assertEqual(response.json()["code"], 3002)
-        self.assertFalse((self.root / "escape.txt").exists())
-
-    @unittest.skip("旧后端下载中转入口已停用，仅保留下层代码")
-    def test_downloads_a_real_file(self) -> None:
-        source = self.root / "downloads"
-        source.mkdir()
-        (source / "report.txt").write_text("downloaded", encoding="utf-8")
-
-        response = self.client.post(
-            "/api/transfer/download",
-            json={
-                "source": "local",
-                "path": "/downloads",
-                "names": ["report.txt"],
-            },
-            headers=self.headers,
-        )
-
-        self.assertEqual(response.status_code, 200, response.text)
-        self.assertEqual(response.content, b"downloaded")
-        self.assertIn(
-            "report.txt",
-            response.headers.get("content-disposition", ""),
-        )
 
     def test_api_never_replays_failed_server_copy_through_relay(self) -> None:
         secondary_root = self.root / "secondary"
@@ -645,7 +381,7 @@ class TransferApiTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(copied.status_code, 200, copied.text)
-        copy_task = self._task(copied.json()["data"]["taskId"])
+        copy_task = self._completed_task(copied.json()["data"]["taskId"])
         self.assertEqual(copy_task["status"], "failed")
         self.assertEqual(copy_task["route"], "direct")
         self.assertFalse((secondary_root / "app.log").exists())
@@ -669,7 +405,7 @@ class TransferApiTests(unittest.TestCase):
             headers=self.headers,
         )
         self.assertEqual(moved.status_code, 200, moved.text)
-        move_task = self._task(moved.json()["data"]["taskId"])
+        move_task = self._completed_task(moved.json()["data"]["taskId"])
         self.assertEqual(move_task["status"], "failed")
         self.assertEqual(move_task["route"], "direct")
         self.assertEqual(
@@ -696,13 +432,19 @@ class TransferApiTests(unittest.TestCase):
             ),  # type: ignore[arg-type]
             SSHCredentials(auth_type="password", password="test-password"),
         )
+        def execute_command(command: str, **kwargs) -> RemoteCommandResult:
+            arguments = shlex.split(command)
+            destination = arguments[-1].split(":", 1)[1]
+            staging = secondary_root / destination.lstrip("/")
+            staging.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(
+                self.remote_root / "app.log",
+                staging / "app.log",
+            )
+            return RemoteCommandResult(0)
+
         executor = RecordingDirectExecutor(
-            lambda: (
-                (secondary_root / "app.log").write_bytes(
-                    (self.remote_root / "app.log").read_bytes()
-                ),
-                RemoteCommandResult(0),
-            )[1]
+            command_action=execute_command
         )
         service = TransferService(
             local_root=self.root,
@@ -745,10 +487,9 @@ class TransferApiTests(unittest.TestCase):
         self.assertEqual(len(executor.calls), 1)
         self.assertEqual(executor.calls[0][1], "srv-main")
         self.assertIn("--archive", executor.calls[0][2])
-        self.assertIn(
-            "receiver@127.0.0.2:/app.log",
-            executor.calls[0][2],
-        )
+        self.assertIn("--partial", executor.calls[0][2])
+        self.assertIn("receiver@127.0.0.2:", executor.calls[0][2])
+        self.assertIn(".opsdeck-transfer-", executor.calls[0][2])
         self.assertEqual(
             (secondary_root / "app.log").read_text(),
             "remote",
@@ -798,46 +539,23 @@ class TransferApiTests(unittest.TestCase):
                     )
                 )
 
-            if arguments[0] == "tar" and "-cf" in arguments:
-                archive = self.remote_root / arguments[
-                    arguments.index("-cf") + 1
-                ].lstrip("/")
-                archive.parent.mkdir(parents=True, exist_ok=True)
-                source_parent = self.remote_root / arguments[
-                    arguments.index("-C") + 1
-                ].lstrip("/")
-                names = arguments[arguments.index("--") + 1 :]
-                with tarfile.open(archive, "w:gz") as packed:
-                    for name in names:
-                        packed.add(source_parent / name, arcname=name)
-                total = len(b"direct directory copy")
-                report(total // 2)
-                report(total)
-            elif arguments[0] == "rsync":
-                source_archive = self.remote_root / arguments[-2].lstrip("/")
-                destination = arguments[-1]
-                _, target_path = destination.split(":", 1)
-                target_archive = secondary_root / target_path.lstrip("/")
-                target_archive.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(source_archive, target_archive)
-                total = target_archive.stat().st_size
-                report(max(1, total // 2))
-                report(total)
-            elif arguments[0] == "tar" and "--extract" in arguments:
-                source_archive = secondary_root / arguments[
-                    arguments.index("--file") + 1
-                ].lstrip("/")
-                destination = secondary_root / arguments[
-                    arguments.index("--directory") + 1
-                ].lstrip("/")
-                destination.mkdir(parents=True, exist_ok=True)
-                with tarfile.open(source_archive, "r:gz") as packed:
-                    packed.extractall(destination)
-                total = len(b"direct directory copy")
-                report(total // 2)
-                report(total)
-            else:
-                self.fail(f"unexpected command: {command}")
+            self.assertEqual(arguments[0], "rsync")
+            separator = arguments.index("--")
+            sources = arguments[separator + 1 : -1]
+            destination = arguments[-1].split(":", 1)[1]
+            staging = secondary_root / destination.lstrip("/")
+            staging.mkdir(parents=True, exist_ok=True)
+            total = 0
+            for source_argument in sources:
+                source = self.remote_root / source_argument.lstrip("/")
+                shutil.copytree(source, staging / source.name)
+                total += sum(
+                    path.stat().st_size
+                    for path in source.rglob("*")
+                    if path.is_file()
+                )
+            report(max(1, total // 2))
+            report(total)
             return RemoteCommandResult(0)
 
         task_holder: dict[str, object] = {}
@@ -887,41 +605,29 @@ class TransferApiTests(unittest.TestCase):
         self.assertIsNone(task.stage)
         self.assertEqual(
             observed_stages,
-            ["packing", "transferring", "unpacking"],
+            ["transferring"],
         )
-        self.assertEqual(len(executor.calls), 3)
+        self.assertEqual(len(executor.calls), 1)
         self.assertEqual(executor.calls[0][1], "srv-main")
-        self.assertIn("tar", executor.calls[0][2])
-        self.assertIn("gzip", executor.calls[0][2])
-        self.assertIn("--checkpoint=1024", executor.calls[0][2])
-        self.assertIn("OPSDECK_PACK", executor.calls[0][2])
-        self.assertIn("/tmp/opsdeck-transfer-", executor.calls[0][2])
-        self.assertIn("rsync", executor.calls[1][2])
-        self.assertIn("receiver@127.0.0.3", executor.calls[1][2])
-        self.assertIn("/tmp/opsdeck-transfer-", executor.calls[1][2])
-        self.assertEqual(executor.calls[2][1], secondary.server.id)
-        self.assertIn("--extract", executor.calls[2][2])
-        self.assertIn("--checkpoint=1024", executor.calls[2][2])
-        self.assertIn("OPSDECK_UNPACK", executor.calls[2][2])
+        self.assertIn("rsync", executor.calls[0][2])
+        self.assertIn("--partial", executor.calls[0][2])
+        self.assertIn("receiver@127.0.0.3", executor.calls[0][2])
+        self.assertIn(".opsdeck-transfer-", executor.calls[0][2])
+        self.assertNotIn("/tmp/", executor.calls[0][2])
         self.assertEqual(
             [entry[3] for entry in observed_progress[::2]],
-            ["pack", "rsync", "unpack"],
+            ["rsync"],
         )
         self.assertEqual(
             [entry[0] for entry in observed_progress[::2]],
-            ["packing", "transferring", "unpacking"],
+            ["transferring"],
         )
         for stage, done_bytes, progress, _ in observed_progress[::2]:
             self.assertGreater(done_bytes, 0, stage)
             self.assertGreater(progress, 0, stage)
             self.assertLess(progress, 100, stage)
-        archive_name = f"opsdeck-transfer-{job.task_id}.tar.gz"
-        self.assertFalse(
-            (self.remote_root / "tmp" / archive_name).exists()
-        )
-        self.assertFalse(
-            (secondary_root / "tmp" / archive_name).exists()
-        )
+        self.assertFalse((self.remote_root / "tmp").exists())
+        self.assertFalse((secondary_root / "tmp").exists())
         self.assertEqual(
             (secondary_root / "course" / "lesson-1" / "notes.txt").read_bytes(),
             b"direct directory copy",
@@ -1241,6 +947,207 @@ class TransferApiTests(unittest.TestCase):
         self.assertEqual(completed["totalBytes"], len("remote"))
         self.assertEqual(completed["progress"], 0)
 
+    def test_server_copy_journals_queued_and_completed_states(self) -> None:
+        secondary, secondary_root = self._add_direct_secondary(
+            "srv-journal",
+            "journal-secondary",
+        )
+        service = self._journal_direct_copy_service(secondary_root)
+        job = service.prepare_transfer(
+            self.session.session_id,
+            self.session,
+            self._server_copy_request(secondary.id),
+        )
+
+        queued = self.journal.get(job.task_id)
+        self.assertIsNotNone(queued)
+        assert queued is not None
+        self.assertEqual(queued.status, "queued")
+
+        service.run_transfer(self.session, job)
+
+        task = service.get_task(self.session.session_id, job.task_id)
+        completed = self.journal.get(job.task_id)
+        self.assertEqual(task.status, "success")
+        self.assertIsNotNone(completed)
+        assert completed is not None
+        self.assertEqual(completed.status, "success")
+        self.assertEqual(
+            self.journal.incomplete_for_owner(queued.owner_key),
+            [],
+        )
+
+    def test_server_copy_counts_existing_staging_bytes_once(self) -> None:
+        secondary, secondary_root = self._add_direct_secondary(
+            "srv-space",
+            "space-secondary",
+        )
+        available = 64 * 1024 * 1024 + len("remote") - 2
+        service = self._journal_direct_copy_service(
+            secondary_root,
+            space_probe=lambda *args: available,
+        )
+        job = service.prepare_transfer(
+            self.session.session_id,
+            self.session,
+            self._server_copy_request(secondary.id),
+        )
+        staging = (
+            secondary_root
+            / f".opsdeck-transfer-{job.task_id}"
+        )
+        staging.mkdir()
+        (staging / "app.log").write_text("re", encoding="utf-8")
+
+        service.run_transfer(self.session, job)
+
+        task = service.get_task(self.session.session_id, job.task_id)
+        self.assertEqual(task.status, "success", task.items)
+        self.assertEqual(
+            (secondary_root / "app.log").read_text(encoding="utf-8"),
+            "remote",
+        )
+
+    def test_recovery_rolls_back_an_interrupted_publish_before_resuming(
+        self,
+    ) -> None:
+        secondary, secondary_root = self._add_direct_secondary(
+            "srv-publish-recovery",
+            "publish-recovery-secondary",
+        )
+        (secondary_root / "app.log").write_text(
+            "published-before-crash",
+            encoding="utf-8",
+        )
+        service = self._journal_direct_copy_service(secondary_root)
+        job = service.prepare_transfer(
+            self.session.session_id,
+            self.session,
+            self._server_copy_request(
+                secondary.id,
+                overwrite=True,
+            ),
+        )
+        staging = (
+            secondary_root
+            / f".opsdeck-transfer-{job.task_id}"
+        )
+        backup = secondary_root / f".opsdeck-backup-{job.task_id}"
+        staging.mkdir()
+        backup.mkdir()
+        (backup / "app.log").write_text("old", encoding="utf-8")
+
+        service.run_transfer(self.session, job)
+
+        task = service.get_task(self.session.session_id, job.task_id)
+        self.assertEqual(task.status, "success", task.items)
+        self.assertEqual(
+            (secondary_root / "app.log").read_text(encoding="utf-8"),
+            "remote",
+        )
+        self.assertFalse(staging.exists())
+        self.assertFalse(backup.exists())
+
+    def test_direct_copy_retries_transient_rsync_failures(self) -> None:
+        responses = iter(
+            (
+                RemoteCommandResult(255, stderr="Connection reset"),
+                RemoteCommandResult(30, stderr="timeout"),
+                RemoteCommandResult(0),
+            )
+        )
+        executor = RecordingDirectExecutor(
+            command_action=lambda *_args, **_kwargs: next(responses)
+        )
+        service = TransferService(
+            local_root=self.root,
+            direct_executor=executor,  # type: ignore[arg-type]
+            direct_retry_delays=(0, 0, 0),
+        )
+
+        result = service._run_direct_copy(
+            self.session,
+            "srv-main",
+            "rsync source target",
+            cancel_event=threading.Event(),
+            on_progress=lambda _copied: None,
+        )
+
+        self.assertEqual(result.exit_code, 0)
+        self.assertEqual(len(executor.calls), 3)
+        self.assertEqual(
+            {call[2] for call in executor.calls},
+            {"rsync source target"},
+        )
+
+    def test_direct_copy_does_not_retry_deterministic_failure(self) -> None:
+        executor = RecordingDirectExecutor(
+            lambda: RemoteCommandResult(
+                23,
+                stderr="Permission denied",
+            )
+        )
+        service = TransferService(
+            local_root=self.root,
+            direct_executor=executor,  # type: ignore[arg-type]
+            direct_retry_delays=(0, 0, 0),
+        )
+
+        result = service._run_direct_copy(
+            self.session,
+            "srv-main",
+            "rsync source target",
+            cancel_event=threading.Event(),
+            on_progress=lambda _copied: None,
+        )
+
+        self.assertEqual(result.exit_code, 23)
+        self.assertEqual(len(executor.calls), 1)
+
+    def test_new_transfer_service_recovers_incomplete_server_copy(
+        self,
+    ) -> None:
+        secondary, secondary_root = self._add_direct_secondary(
+            "srv-recover",
+            "recover-secondary",
+        )
+        crashed_service = self._journal_direct_copy_service(secondary_root)
+        job = crashed_service.prepare_transfer(
+            self.session.session_id,
+            self.session,
+            self._server_copy_request(secondary.id),
+        )
+        recovered_service = self._journal_direct_copy_service(
+            secondary_root,
+            session_detacher=lambda session, _server_ids: session,
+        )
+
+        recovered_service.recover_for_session(self.session)
+
+        deadline = time.monotonic() + 5
+        while True:
+            task = recovered_service.get_task(
+                self.session.session_id,
+                job.task_id,
+            )
+            if task.status == "success":
+                recovered_service._queue.join()
+                break
+            if task.status in {"failed", "cancelled"}:
+                self.fail(f"recovered transfer failed: {task}")
+            if time.monotonic() >= deadline:
+                self.fail(f"recovered transfer did not finish: {task}")
+            time.sleep(0.01)
+
+        self.assertEqual(
+            (secondary_root / "app.log").read_text(encoding="utf-8"),
+            "remote",
+        )
+        persisted = self.journal.get(job.task_id)
+        self.assertIsNotNone(persisted)
+        assert persisted is not None
+        self.assertEqual(persisted.status, "success")
+
     def test_does_not_overwrite_without_permission(self) -> None:
         source = self.root / "conflict-source"
         target = self.root / "conflict-target"
@@ -1269,7 +1176,7 @@ class TransferApiTests(unittest.TestCase):
         )
 
         self.assertEqual(response.status_code, 200, response.text)
-        task = self._task(response.json()["data"]["taskId"])
+        task = self._completed_task(response.json()["data"]["taskId"])
         self.assertEqual(task["status"], "failed")
         self.assertEqual(task["items"][0]["status"], "failed")
         self.assertEqual(

@@ -2,11 +2,14 @@ import hashlib
 import http.client
 import importlib.util
 import json
+import os
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 
 AGENT_PATH = (
@@ -81,6 +84,34 @@ class DirectUploadAgentTests(unittest.TestCase):
         status = agent.control_main(config, "status", {})
         self.assertEqual(status["publicUrl"], payload["publicUrl"])
         self.assertTrue(status["insecureHttp"])
+        self.assertTrue(status["downloadProgressSupported"])
+        self.assertTrue(status["downloadCancellationSupported"])
+
+    def test_download_control_actions_report_progress_and_cancel(self) -> None:
+        source = self.root / "control.bin"
+        source.write_bytes(b"control")
+        created = self.state.create_download(
+            {
+                "sourcePath": str(source),
+                "filename": "control.bin",
+                "deleteAfter": True,
+            }
+        )
+        status = agent.control_main(
+            self.config,
+            "get_download",
+            {"downloadId": created["downloadId"]},
+        )
+        self.assertEqual(status["status"], "ready")
+        self.assertEqual(status["doneBytes"], 0)
+
+        cancelled = agent.control_main(
+            self.config,
+            "cancel_download",
+            {"downloadId": created["downloadId"]},
+        )
+        self.assertEqual(cancelled["status"], "cancelled")
+        self.assertFalse(source.exists())
 
     def test_ticket_is_bound_expires_and_cannot_be_replayed(self) -> None:
         created = self._create()
@@ -343,7 +374,71 @@ class DirectUploadAgentTests(unittest.TestCase):
         with self.assertRaises(agent.AgentError):
             self.state.consume(created["ticket"]["value"])
 
-    def test_download_streams_directly_and_consumes_one_time_ticket(self) -> None:
+    def test_cleanup_removes_only_stale_orphan_download_archives(self) -> None:
+        stale = (
+            self.config.download_staging_dir
+            / "opsdeck-download-orphan-old.tar.gz"
+        )
+        fresh = (
+            self.config.download_staging_dir
+            / "opsdeck-download-orphan-new.tar.gz"
+        )
+        stale.write_bytes(b"stale")
+        fresh.write_bytes(b"fresh")
+        stale_time = time.time() - self.config.retention_seconds - 10
+        os.utime(stale, (stale_time, stale_time))
+        db = self.state.connect()
+        try:
+            self.state._cleanup_downloads(db)
+        finally:
+            db.close()
+
+        self.assertFalse(stale.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_initialize_migrates_existing_download_progress_columns(self) -> None:
+        state_dir = self.root / "legacy-state"
+        state_dir.mkdir()
+        db = sqlite3.connect(state_dir / "state.sqlite3")
+        try:
+            db.execute(
+                "CREATE TABLE downloads ("
+                "id TEXT PRIMARY KEY, filename TEXT NOT NULL, "
+                "source_path TEXT NOT NULL, size INTEGER NOT NULL, "
+                "source_mtime_ns INTEGER NOT NULL DEFAULT 0, "
+                "delete_after INTEGER NOT NULL, created_at REAL NOT NULL, "
+                "expires_at REAL NOT NULL, used_at REAL, "
+                "session_digest TEXT, session_expires_at REAL, "
+                "completed_at REAL)"
+            )
+            db.commit()
+        finally:
+            db.close()
+        config_path = self.root / "legacy-config.json"
+        config_path.write_text(
+            json.dumps(
+                {
+                    "publicUrl": "https://upload.example.test",
+                    "allowedOrigins": ["https://ops.example.test"],
+                    "proxyMode": True,
+                    "stateDir": str(state_dir),
+                }
+            ),
+            encoding="utf-8",
+        )
+        legacy_state = agent.State(agent.Config(config_path))
+        db = legacy_state.connect()
+        try:
+            columns = {
+                row["name"]
+                for row in db.execute("PRAGMA table_info(downloads)").fetchall()
+            }
+        finally:
+            db.close()
+        self.assertIn("cancelled_at", columns)
+        self.assertIn("sent_bytes", columns)
+
+    def test_download_exchanges_ticket_for_resumable_range_session(self) -> None:
         source = self.root / "report.bin"
         data = bytes(index % 239 for index in range(2 * 1024 * 1024 + 17))
         source.write_bytes(data)
@@ -354,6 +449,10 @@ class DirectUploadAgentTests(unittest.TestCase):
                 "deleteAfter": True,
             }
         )
+        initial_status = self.state.download_status(download["downloadId"])
+        self.assertEqual(initial_status["status"], "ready")
+        self.assertEqual(initial_status["doneBytes"], 0)
+        self.assertEqual(initial_status["totalBytes"], len(data))
         server = agent.UploadHTTPServer(
             ("127.0.0.1", 0),
             self.config,
@@ -367,41 +466,119 @@ class DirectUploadAgentTests(unittest.TestCase):
                 server.server_port,
                 timeout=10,
             )
+            body = (
+                "ticket="
+                + agent.quote(download["ticket"], safe="")
+                + "&downloadId="
+                + agent.quote(download["downloadId"], safe="")
+            )
             connection.request(
-                "GET",
-                "/v1/download",
+                "POST",
+                "/v1/download/session",
+                body=body,
                 headers={
-                    "Authorization": f"OpsDeck-Download {download['ticket']}",
                     "Origin": "https://ops.example.test",
+                    "Content-Type": "application/x-www-form-urlencoded",
                 },
             )
-            response = connection.getresponse()
-            received = response.read()
-            self.assertEqual(response.status, 200)
-            self.assertEqual(received, data)
+            exchange = connection.getresponse()
+            exchange.read()
+            self.assertEqual(exchange.status, 303)
             self.assertEqual(
-                response.getheader("Content-Length"),
-                str(len(data)),
+                exchange.getheader("Location"),
+                f"/v1/download/{download['downloadId']}",
             )
-            self.assertEqual(
-                response.getheader("Access-Control-Allow-Origin"),
-                "https://ops.example.test",
+            cookie = exchange.getheader("Set-Cookie", "").partition(";")[0]
+            self.assertIn("HttpOnly", exchange.getheader("Set-Cookie", ""))
+            self.assertTrue(cookie)
+
+            split = 700_000
+            connection.request(
+                "GET",
+                f"/v1/download/{download['downloadId']}",
+                headers={
+                    "Cookie": cookie,
+                    "Origin": "https://ops.example.test",
+                    "Range": f"bytes=0-{split - 1}",
+                },
             )
+            first = connection.getresponse()
+            first_body = first.read()
+            self.assertEqual(first.status, 206)
+            self.assertEqual(first_body, data[:split])
+            self.assertIn(
+                "bytes 0-",
+                first.getheader("Content-Range", ""),
+            )
+            self.assertTrue(first.getheader("ETag"))
+            self.assertTrue(source.exists())
+            progress = self.state.download_status(download["downloadId"])
+            self.assertEqual(progress["status"], "transferring")
+            self.assertEqual(progress["doneBytes"], split)
+            etag = first.getheader("ETag")
+            self.assertIn(
+                "Max-Age=",
+                first.getheader("Set-Cookie", ""),
+            )
+
+            connection.request(
+                "GET",
+                f"/v1/download/{download['downloadId']}",
+                headers={
+                    "Cookie": cookie,
+                    "Origin": "https://ops.example.test",
+                    "Range": f"bytes={split}-",
+                    "If-Range": etag,
+                },
+            )
+            remainder = connection.getresponse()
+            remainder_body = remainder.read()
+            self.assertEqual(remainder.status, 206)
+            self.assertEqual(remainder_body, data[split:])
             self.assertIn(
                 "report.bin",
-                response.getheader("Content-Disposition", ""),
+                remainder.getheader("Content-Disposition", ""),
             )
+            progress = self.state.download_status(download["downloadId"])
+            self.assertEqual(progress["status"], "transferring")
+            self.assertEqual(progress["doneBytes"], len(data))
+            self.assertEqual(
+                remainder.getheader("Access-Control-Allow-Origin"),
+                "https://ops.example.test",
+            )
+            # A range that merely ends at EOF does not prove that earlier
+            # bytes were received; keep generated archives for a later resume.
+            self.assertTrue(source.exists())
+            connection.request(
+                "GET",
+                f"/v1/download/{download['downloadId']}",
+                headers={
+                    "Cookie": cookie,
+                    "Origin": "https://ops.example.test",
+                    "Range": "bytes=0-",
+                    "If-Range": etag,
+                },
+            )
+            complete = connection.getresponse()
+            self.assertEqual(complete.status, 206)
+            self.assertEqual(complete.read(), data)
             deadline = time.monotonic() + 1
             while source.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertFalse(source.exists())
+            completed_status = self.state.download_status(
+                download["downloadId"]
+            )
+            self.assertEqual(completed_status["status"], "success")
+            self.assertEqual(completed_status["doneBytes"], len(data))
 
             connection.request(
-                "GET",
-                "/v1/download",
+                "POST",
+                "/v1/download/session",
+                body=body,
                 headers={
-                    "Authorization": f"OpsDeck-Download {download['ticket']}",
                     "Origin": "https://ops.example.test",
+                    "Content-Type": "application/x-www-form-urlencoded",
                 },
             )
             replay = connection.getresponse()
@@ -409,6 +586,183 @@ class DirectUploadAgentTests(unittest.TestCase):
             replay.read()
             connection.close()
         finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_download_can_be_cancelled_while_streaming(self) -> None:
+        source = self.root / "streaming.bin"
+        size = 64 * 1024 * 1024
+        with source.open("wb") as handle:
+            handle.truncate(size)
+        download = self.state.create_download(
+            {
+                "sourcePath": str(source),
+                "filename": "streaming.bin",
+                "deleteAfter": True,
+            }
+        )
+        server = agent.UploadHTTPServer(
+            ("127.0.0.1", 0),
+            self.config,
+            self.state,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1",
+            server.server_port,
+            timeout=10,
+        )
+        try:
+            body = (
+                "ticket="
+                + agent.quote(download["ticket"], safe="")
+                + "&downloadId="
+                + agent.quote(download["downloadId"], safe="")
+            )
+            connection.request(
+                "POST",
+                "/v1/download/session",
+                body=body,
+                headers={
+                    "Origin": "https://ops.example.test",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+            exchange = connection.getresponse()
+            exchange.read()
+            cookie = exchange.getheader("Set-Cookie", "").partition(";")[0]
+
+            with (
+                patch.object(agent, "BUFFER_BYTES", 64 * 1024),
+                patch.object(
+                    agent,
+                    "DOWNLOAD_CANCEL_CHECK_BYTES",
+                    64 * 1024,
+                ),
+            ):
+                connection.request(
+                    "GET",
+                    f"/v1/download/{download['downloadId']}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": "https://ops.example.test",
+                    },
+                )
+                response = connection.getresponse()
+                self.assertEqual(response.status, 200)
+                received = len(response.read(64 * 1024))
+
+                cancelled = self.state.cancel_download(
+                    download["downloadId"]
+                )
+                self.assertEqual(cancelled["status"], "cancelled")
+
+                try:
+                    received += len(response.read())
+                except http.client.IncompleteRead as exc:
+                    received += len(exc.partial)
+
+            self.assertLess(received, size)
+            final_status = self.state.download_status(download["downloadId"])
+            self.assertEqual(final_status["status"], "cancelled")
+            self.assertLess(final_status["doneBytes"], size)
+            self.assertFalse(source.exists())
+
+            verify_connection = http.client.HTTPConnection(
+                "127.0.0.1",
+                server.server_port,
+                timeout=10,
+            )
+            try:
+                verify_connection.request(
+                    "GET",
+                    f"/v1/download/{download['downloadId']}",
+                    headers={
+                        "Cookie": cookie,
+                        "Origin": "https://ops.example.test",
+                    },
+                )
+                rejected = verify_connection.getresponse()
+                rejected.read()
+                self.assertEqual(rejected.status, 401)
+            finally:
+                verify_connection.close()
+        finally:
+            connection.close()
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_download_rejects_a_source_changed_after_prepare(self) -> None:
+        source = self.root / "changing.bin"
+        source.write_bytes(b"a" * 1024)
+        original_stat = source.stat()
+        download = self.state.create_download(
+            {
+                "sourcePath": str(source),
+                "filename": "changing.bin",
+                "deleteAfter": False,
+            }
+        )
+        server = agent.UploadHTTPServer(
+            ("127.0.0.1", 0),
+            self.config,
+            self.state,
+        )
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        connection = http.client.HTTPConnection(
+            "127.0.0.1",
+            server.server_port,
+            timeout=10,
+        )
+        try:
+            body = (
+                "ticket="
+                + agent.quote(download["ticket"], safe="")
+                + "&downloadId="
+                + agent.quote(download["downloadId"], safe="")
+            )
+            connection.request(
+                "POST",
+                "/v1/download/session",
+                body=body,
+                headers={
+                    "Origin": "https://ops.example.test",
+                    "Content-Type": "application/x-www-form-urlencoded",
+                },
+            )
+            exchange = connection.getresponse()
+            exchange.read()
+            cookie = exchange.getheader("Set-Cookie", "").partition(";")[0]
+
+            source.write_bytes(b"b" * 1024)
+            os.utime(
+                source,
+                ns=(
+                    original_stat.st_atime_ns,
+                    original_stat.st_mtime_ns + 1_000_000_000,
+                ),
+            )
+            connection.request(
+                "GET",
+                f"/v1/download/{download['downloadId']}",
+                headers={
+                    "Cookie": cookie,
+                    "Origin": "https://ops.example.test",
+                    "Range": "bytes=512-1023",
+                },
+            )
+            changed = connection.getresponse()
+            payload = json.loads(changed.read())
+
+            self.assertEqual(changed.status, 409)
+            self.assertEqual(payload["code"], "source_changed")
+            self.assertEqual(source.read_bytes(), b"b" * 1024)
+        finally:
+            connection.close()
             server.shutdown()
             server.server_close()
             thread.join(timeout=2)

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 from dataclasses import dataclass
 from secrets import token_urlsafe
 from threading import Event, RLock
@@ -7,7 +9,7 @@ from paramiko import SSHClient
 from app.core.origins import http_origin_for_host, normalize_origin
 from app.core.errors import ApiError, ErrorCode
 from app.schemas import LoginReq, ServerInfo, ServerItem
-from app.services.ssh import SSHCredentials
+from app.services.ssh import SSHCredentials, connect_ssh_credentials
 
 
 MAIN_SERVER_ID = "srv-main"
@@ -199,6 +201,70 @@ class AuthSession:
         if previous is not None and previous is not connection:
             previous.close()
         return record
+
+    def detached_for_transfer(
+        self,
+        server_ids: list[str],
+    ) -> AuthSession:
+        """Create task-owned SSH connections that survive page logout."""
+
+        records = {
+            record.server.id: record
+            for record in self.records_snapshot()
+        }
+        main = records.get(MAIN_SERVER_ID)
+        if main is None:
+            raise ApiError(ErrorCode.SERVER_NOT_CONNECTED)
+
+        def clone(record: ServerRecord, *, is_main: bool = False) -> ServerRecord:
+            if not record.is_connected():
+                raise ApiError(ErrorCode.SERVER_NOT_CONNECTED)
+            server = record.server
+            connection = connect_ssh_credentials(
+                server.host,
+                server.port,
+                server.user,
+                record.credentials,
+            )
+            cloned = ServerRecord(
+                server=server.model_copy(
+                    update={"status": "connected"}
+                ),
+                connection=connection,
+                credentials=record.credentials,
+                is_main=is_main,
+                is_fixed=record.is_fixed,
+            )
+            return cloned
+
+        detached = AuthSession(
+            self.session_id,
+            clone(main, is_main=True),
+            page_origin=self.page_origin,
+        )
+        try:
+            for server_id in dict.fromkeys(server_ids):
+                if server_id == MAIN_SERVER_ID:
+                    continue
+                record = records.get(server_id)
+                if record is None:
+                    raise ApiError(ErrorCode.SERVER_NOT_CONNECTED)
+                cloned = clone(record)
+                try:
+                    detached.add_server(
+                        record.server,
+                        cloned.connection,
+                        record.credentials,
+                        is_fixed=record.is_fixed,
+                    )
+                except Exception:
+                    if cloned.connection is not None:
+                        cloned.connection.close()
+                    raise
+        except Exception:
+            detached.close()
+            raise
+        return detached
 
     def mark_failed(self, server_id: str, error: str | None = None) -> None:
         with self._lock:
