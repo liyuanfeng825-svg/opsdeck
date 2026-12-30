@@ -592,9 +592,9 @@ if command -v systemctl >/dev/null 2>&1 &&
   exit 0
 fi
 if command -v setsid >/dev/null 2>&1; then
-  nohup setsid {shlex.quote(binary_path)} serve </dev/null >/dev/null 2>&1 &
+  nohup setsid python3 {shlex.quote(binary_path)} serve </dev/null >/dev/null 2>&1 &
 else
-  nohup {shlex.quote(binary_path)} serve </dev/null >/dev/null 2>&1 &
+  nohup python3 {shlex.quote(binary_path)} serve </dev/null >/dev/null 2>&1 &
 fi
 pid=$!
 printf '%s\\n' "$pid" > "$pid_file"

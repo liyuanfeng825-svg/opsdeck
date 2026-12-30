@@ -151,7 +151,7 @@ class ExecutionApiTests(unittest.TestCase):
         session_store.close_all()
         self.temp_dir.cleanup()
 
-    def test_creates_ordered_scripts_and_reports_completion(self) -> None:
+    def test_normalizes_ordered_scripts_and_reports_completion(self) -> None:
         response = self.client.post(
             "/api/exec/batch",
             json={
@@ -163,8 +163,8 @@ class ExecutionApiTests(unittest.TestCase):
                 ],
                 "mode": "script",
                 "scripts": [
-                    {"name": "01-check.sh", "content": "echo check\n"},
-                    {"name": "02-deploy.sh", "content": "echo deploy\n"},
+                    {"name": "01-check.sh", "content": "echo check\r\n"},
+                    {"name": "02-deploy.sh", "content": "echo deploy\r"},
                 ],
                 "timeoutSec": 30,
             },
@@ -233,6 +233,35 @@ class ExecutionApiTests(unittest.TestCase):
             [script["name"] for script in payload["results"][0]["scripts"]],
             ["01-check.sh", "02-deploy.sh"],
         )
+
+    def test_runner_stops_remaining_scripts_inside_loop(self) -> None:
+        response = self.client.post(
+            "/api/exec/batch",
+            json={
+                "targets": [
+                    {
+                        "serverId": "srv-main",
+                        "terminalId": "term-main",
+                    }
+                ],
+                "mode": "script",
+                "scripts": [
+                    {"name": "01-check.sh", "content": "exit 7\n"},
+                    {"name": "02-deploy.sh", "content": "echo deploy\n"},
+                ],
+                "timeoutSec": 30,
+            },
+            headers=self.headers,
+        )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        work_dir = next((self.root / "tmp").glob("opsdeck-exec-*"))
+        runner = (work_dir / "runner.sh").read_text(encoding="utf-8")
+        loop_start = runner.index('for slot in "${!script_indices[@]}"; do')
+        loop_end = runner.index("done\nmarker server_done")
+        failure_branch = runner.index('if [ "$rc" -ne 0 ]; then')
+        self.assertLess(loop_start, failure_branch)
+        self.assertLess(runner.index("    break", failure_branch), loop_end)
 
     def test_rejects_non_bash_files(self) -> None:
         response = self.client.post(
