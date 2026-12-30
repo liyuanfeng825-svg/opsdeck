@@ -103,6 +103,80 @@ export interface ServerListResp {
   servers: ServerItem[];
 }
 
+export type HardwareSnapshotStatus =
+  | "ok"
+  | "partial"
+  | "unsupported"
+  | "error"
+  | "disconnected";
+
+export interface HardwareCpuInfo {
+  model?: string;
+  architecture?: string;
+  physicalCores?: number;
+  logicalCores?: number;
+  usagePercent?: number;
+}
+
+export interface HardwareMemoryInfo {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+}
+
+export interface HardwareDiskSummary {
+  totalBytes: number;
+  usedBytes: number;
+  availableBytes: number;
+  usagePercent?: number;
+}
+
+export interface HardwareGpuInfo {
+  index: number;
+  name?: string;
+  kind?: "integrated" | "discrete" | "unknown";
+  pciAddress?: string;
+  vendorId?: string;
+  deviceId?: string;
+  driver?: string;
+  metricsStatus?: "live" | "needs_driver" | "unsupported" | "error";
+  metricsSource?: string;
+  metricsReason?: string;
+  usagePercent?: number;
+  memoryUsedBytes?: number;
+  memoryTotalBytes?: number;
+}
+
+export interface HardwareDriverProvisioning {
+  state:
+    | "checking"
+    | "installing"
+    | "installed"
+    | "restart_required"
+    | "unsupported"
+    | "error";
+  message: string;
+  packages: string[];
+  updatedAt: number;
+}
+
+export interface ServerHardwareSnapshot {
+  serverId: string;
+  serverName: string;
+  host: string;
+  status: HardwareSnapshotStatus;
+  collectedAt?: number;
+  latencyMs: number;
+  stale: boolean;
+  cpu: HardwareCpuInfo;
+  memory: HardwareMemoryInfo;
+  diskSummary: HardwareDiskSummary;
+  gpus: HardwareGpuInfo[];
+  driverProvisioning?: HardwareDriverProvisioning;
+  warnings: string[];
+  error?: string;
+}
+
 // ===================== 文件 =====================
 export interface Entry {
   name: string;

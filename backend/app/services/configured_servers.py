@@ -17,6 +17,7 @@ from app.services.direct_agent_config import (
     direct_agent_provisioner,
 )
 from app.services.direct_mesh import DirectMeshService, direct_mesh_service
+from app.services.hardware import HardwareService, hardware_service
 from app.services.sessions import AuthSession
 from app.services.ssh import (
     SSHCredentials,
@@ -322,11 +323,13 @@ class AutoConnectService:
         *,
         mesh: DirectMeshService | None = None,
         agent_provisioner: DirectAgentProvisioner | None = None,
+        hardware: HardwareService | None = None,
         reconnect_interval: float = 15.0,
     ) -> None:
         self._store = store
         self._mesh = mesh or direct_mesh_service
         self._agent = agent_provisioner or direct_agent_provisioner
+        self._hardware = hardware or hardware_service
         self._reconnect_interval = reconnect_interval
         self._watchers: dict[str, Thread] = {}
         self._watcher_lock = Lock()
@@ -337,6 +340,7 @@ class AutoConnectService:
 
     def start(self, session: AuthSession) -> None:
         self._executor.submit(self._prepare_direct, session)
+        self._executor.submit(self._ensure_hardware, session, "srv-main")
         for configured in self._store.list_enabled():
             if session.find_by_endpoint(
                 configured.host,
@@ -452,6 +456,20 @@ class AutoConnectService:
     def _prepare_direct(self, session: AuthSession) -> None:
         self._ensure_direct(session, ["srv-main"])
 
+    def _ensure_hardware(
+        self,
+        session: AuthSession,
+        server_id: str,
+    ) -> None:
+        self._hardware.ensure_drivers(session, server_id)
+
+    def ensure_drivers(
+        self,
+        session: AuthSession,
+        server_id: str,
+    ) -> None:
+        self._executor.submit(self._ensure_hardware, session, server_id)
+
     def _connect(
         self,
         session: AuthSession,
@@ -480,6 +498,7 @@ class AutoConnectService:
             connection.close()
             return
         self._ensure_direct(session, [configured.id])
+        self._ensure_hardware(session, configured.id)
 
 
 configured_server_store = ConfiguredServerStore()

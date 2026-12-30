@@ -12,18 +12,21 @@ from app.schemas import (
     ApiResponse,
     ServerInfo,
     ServerListResp,
+    ServerHardwareSnapshot,
     TestServerReq,
     TestServerResp,
 )
 from app.services import (
     AuthSession,
     SSHCredentials,
+    auto_connect_service,
     connect_ssh_credentials,
     configured_server_store,
 )
 from app.services.configured_servers import ensure_direct_connectivity
 from app.services.direct_agent_config import direct_agent_provisioner
 from app.services.direct_mesh import direct_mesh_service
+from app.services.hardware import hardware_service
 
 router = APIRouter(prefix="/api/servers", tags=["服务器"])
 
@@ -193,6 +196,19 @@ def refresh_servers(
     return ApiResponse[ServerListResp](data=data)
 
 
+@router.get(
+    "/{server_id}/hardware",
+    response_model=ApiResponse[ServerHardwareSnapshot],
+)
+def get_server_hardware(
+    server_id: str,
+    session: Annotated[AuthSession, Depends(require_session)],
+) -> ApiResponse[ServerHardwareSnapshot]:
+    return ApiResponse[ServerHardwareSnapshot](
+        data=hardware_service.snapshot(session, server_id)
+    )
+
+
 @router.post(
     "/{server_id}/reconnect",
     response_model=ApiResponse[AddServerResp],
@@ -214,6 +230,7 @@ def reconnect_server(
         raise
     record = session.replace_connection(server_id, connection)
     ensure_direct_connectivity(session, [server_id])
+    auto_connect_service.ensure_drivers(session, server_id)
     return ApiResponse[AddServerResp](
         data=AddServerResp(server=record.server)
     )

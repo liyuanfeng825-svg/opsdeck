@@ -3,6 +3,8 @@ from .auth import LoginReq, LoginResp, ServerInfo
 from .servers import (
     AddServerReq, AddServerResp, TestServerReq, TestServerResp,
     ServerItem, ServerListResp,
+    HardwareCpuInfo, HardwareMemoryInfo, HardwareDiskSummary,
+    HardwareGpuInfo, HardwareDriverProvisioning, ServerHardwareSnapshot,
 )
 from .fs import (
     Entry, ListResp, MkdirReq, MkdirResp,
@@ -34,6 +36,9 @@ __all__ = [
     "LoginReq", "LoginResp", "ServerInfo",
     "AddServerReq", "AddServerResp", "TestServerReq", "TestServerResp",
     "ServerItem", "ServerListResp",
+    "HardwareCpuInfo", "HardwareMemoryInfo", "HardwareDiskSummary",
+    "HardwareGpuInfo", "HardwareDriverProvisioning",
+    "ServerHardwareSnapshot",
     "Entry", "ListResp", "MkdirReq", "MkdirResp", "DeleteReq", "DeleteResp",
     "CopyReq", "CopyResp",
     "RenameReq", "RenameResp", "CompressReq", "CompressResp",

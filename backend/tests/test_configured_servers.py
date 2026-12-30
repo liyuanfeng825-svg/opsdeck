@@ -14,6 +14,7 @@ from app.services import session_store
 from app.services.configured_servers import (
     AutoConnectService,
     ConfiguredServerStore,
+    auto_connect_service,
 )
 from app.services.direct_agent_config import direct_agent_provisioner
 from app.services.ssh import SSHCredentials
@@ -61,9 +62,24 @@ class ConfiguredServerTests(unittest.TestCase):
             ),
         )
         self.agent_patch.start()
+        self.hardware_calls: list[tuple[str, str]] = []
+        self.hardware = SimpleNamespace(
+            ensure_drivers=lambda session, server_id: (
+                self.hardware_calls.append(
+                    (session.session_id, server_id)
+                )
+            )
+        )
+        self.hardware_patch = patch.object(
+            auto_connect_service,
+            "_hardware",
+            self.hardware,
+        )
+        self.hardware_patch.start()
 
     def tearDown(self) -> None:
         session_store.close_all()
+        self.hardware_patch.stop()
         self.agent_patch.stop()
         self.env.stop()
         self.temp.cleanup()
@@ -131,7 +147,7 @@ class ConfiguredServerTests(unittest.TestCase):
         )
 
         auto_connection = FakeConnection()
-        service = AutoConnectService(self.store)
+        service = AutoConnectService(self.store, hardware=self.hardware)
         with patch(
             "app.services.configured_servers.connect_ssh_credentials",
             return_value=auto_connection,
@@ -144,7 +160,17 @@ class ConfiguredServerTests(unittest.TestCase):
                     for item in session.list_servers()
                     if item.id == configured.id
                 )
-                if fixed.status != "connecting":
+                if (
+                    fixed.status != "connecting"
+                    and {
+                        "srv-main",
+                        configured.id,
+                    }
+                    <= {
+                        server_id
+                        for _, server_id in self.hardware_calls
+                    }
+                ):
                     break
                 time.sleep(0.01)
 
@@ -163,6 +189,10 @@ class ConfiguredServerTests(unittest.TestCase):
         self.assertEqual(
             [item.id for item in self.store.list_enabled()],
             [configured.id],
+        )
+        self.assertTrue(
+            {"srv-main", configured.id}
+            <= {server_id for _, server_id in self.hardware_calls}
         )
 
     def test_login_starts_fixed_server_connections(self) -> None:
@@ -258,6 +288,7 @@ class ConfiguredServerTests(unittest.TestCase):
                     current.session_id
                 )
             ),
+            hardware=self.hardware,
             reconnect_interval=0.01,
         )
         with patch(
@@ -319,6 +350,7 @@ class ConfiguredServerTests(unittest.TestCase):
                     current.session_id
                 )
             ),
+            hardware=self.hardware,
             reconnect_interval=0.01,
         )
         with patch(

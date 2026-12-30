@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ApiClientError,
+  deleteServer,
   getServers,
   login,
   logout,
@@ -166,6 +167,13 @@ export default function App() {
     }
   };
 
+  const handleDeleteServer = async (serverId: string) => {
+    await deleteServer(serverId);
+    setServers((current) =>
+      current.filter((server) => server.id !== serverId),
+    );
+  };
+
   if (!session) {
     return <LoginPage onSubmit={handleLogin} />;
   }
@@ -180,6 +188,7 @@ export default function App() {
       onLogout={handleLogout}
       onServerAdded={handleServerAdded}
       onReconnect={handleReconnect}
+      onDeleteServer={handleDeleteServer}
     />
   );
 }

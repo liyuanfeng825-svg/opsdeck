@@ -59,6 +59,7 @@ import { FilePane } from "./FilePane";
 import { MkdirModal } from "./MkdirModal";
 import { Modal } from "./Modal";
 import { ScriptModal } from "./ScriptModal";
+import { ServerHardwareCard } from "./ServerHardwareCard";
 import { TerminalDock } from "./TerminalDock";
 import { TextActionModal } from "./TextActionModal";
 import { TransferDrawer } from "./TransferDrawer";
@@ -75,6 +76,7 @@ interface WorkspaceProps {
   onLogout: () => Promise<void>;
   onServerAdded: (server: ServerInfo) => void;
   onReconnect: (serverId: string) => void;
+  onDeleteServer: (serverId: string) => Promise<void>;
 }
 
 interface TransferDialog {
@@ -184,6 +186,7 @@ export function Workspace({
   onLogout,
   onServerAdded,
   onReconnect,
+  onDeleteServer,
 }: WorkspaceProps) {
   const [initialLayout] = useState(readLayout);
   const [panels, setPanels] = useState<Record<PaneKey, FilePanel>>({
@@ -215,6 +218,10 @@ export function Workspace({
   const [transferHistoryOpen, setTransferHistoryOpen] = useState(false);
   const [notice, setNotice] = useState<Notice | null>(null);
   const [scriptOpen, setScriptOpen] = useState(false);
+  const [hardwareServerIds, setHardwareServerIds] = useState<string[]>([]);
+  const [serverToDelete, setServerToDelete] = useState<ServerItem | null>(null);
+  const [deletingServer, setDeletingServer] = useState(false);
+  const [deleteServerError, setDeleteServerError] = useState("");
   const [batchRequest, setBatchRequest] = useState<BatchRequest | null>(null);
   const [terminalServerRequest, setTerminalServerRequest] =
     useState<TerminalServerRequest | null>(null);
@@ -274,6 +281,9 @@ export function Workspace({
   const connectedServers = useMemo(
     () => servers.filter((server) => server.status === "connected"),
     [servers],
+  );
+  const hardwareServers = servers.filter((server) =>
+    hardwareServerIds.includes(server.id),
   );
 
   const serverName = useCallback(
@@ -719,6 +729,61 @@ export function Workspace({
     );
   };
 
+  const closeDeleteServerDialog = () => {
+    if (deletingServer) {
+      return;
+    }
+    setServerToDelete(null);
+    setDeleteServerError("");
+  };
+
+  const confirmDeleteServer = async () => {
+    const target = serverToDelete;
+    if (!target || deletingServer) {
+      return;
+    }
+    setDeletingServer(true);
+    setDeleteServerError("");
+    try {
+      await onDeleteServer(target.id);
+      setHardwareServerIds((current) =>
+        current.filter((id) => id !== target.id),
+      );
+      for (const key of ["left", "right"] as const) {
+        if (panelsRef.current[key].source !== target.id) {
+          continue;
+        }
+        setPanels((current) => ({
+          ...current,
+          [key]: createPanel(session.server.id),
+        }));
+        void loadPane(key, session.server.id, "/");
+      }
+      setServerToDelete(null);
+      setNotice({
+        kind: "success",
+        text: `已删除固定服务器 ${target.name}`,
+      });
+      addLog(
+        "删除服务器",
+        target.name,
+        "success",
+        `${target.user}@${target.host}:${target.port}`,
+      );
+    } catch (error) {
+      const message = errorText(error, "删除服务器失败");
+      setDeleteServerError(message);
+      addLog(
+        "删除服务器",
+        target.name,
+        "failed",
+        `${target.user}@${target.host}:${target.port}；${message}`,
+      );
+    } finally {
+      setDeletingServer(false);
+    }
+  };
+
   const handleLogout = async () => {
     setLogoutError("");
     try {
@@ -971,25 +1036,62 @@ export function Workspace({
                   className={`s-status ${server.status}`}
                   title={server.error}
                 >
-                  {statusText[server.status]}
-                  {server.status === "failed" && (
+                  <span>{statusText[server.status]}</span>
+                  <span className="server-card-actions">
+                    {server.status === "failed" && (
+                      <button
+                        className="server-retry"
+                        type="button"
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onReconnect(server.id);
+                          addLog(
+                            "重连",
+                            server.name,
+                            "info",
+                            `${server.host}:${server.port}`,
+                          );
+                        }}
+                      >
+                        重试
+                      </button>
+                    )}
                     <button
-                      className="server-retry"
+                      className="server-hardware-trigger"
                       type="button"
+                      title={`${server.name} 硬件信息`}
+                      aria-label={`查看 ${server.name} 的硬件信息`}
                       onClick={(event) => {
                         event.stopPropagation();
-                        onReconnect(server.id);
-                        addLog(
-                          "重连",
-                          server.name,
-                          "info",
-                          `${server.host}:${server.port}`,
+                        setHardwareServerIds((current) =>
+                          current.includes(server.id)
+                            ? current.filter((id) => id !== server.id)
+                            : [...current, server.id],
                         );
                       }}
                     >
-                      重试
+                      <svg viewBox="0 0 16 16" aria-hidden="true">
+                        <path d="M5 2h6v2h2v2h1v4h-1v2h-2v2H5v-2H3v-2H2V6h1V4h2V2Zm1 4v4h4V6H6Z" />
+                      </svg>
                     </button>
-                  )}
+                    {server.isFixed && !server.isMain && (
+                      <button
+                        className="server-delete-trigger"
+                        type="button"
+                        title={`删除固定服务器 ${server.name}`}
+                        aria-label={`删除固定服务器 ${server.name}`}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          setDeleteServerError("");
+                          setServerToDelete(server);
+                        }}
+                      >
+                        <svg viewBox="0 0 16 16" aria-hidden="true">
+                          <path d="M5.5 2.5h5l.5 1.5h2.5v1.5h-12V4H4l.5-1.5Zm-2 4h9l-.7 7H4.2l-.7-7Zm3 1.5v4h1.2v-4H6.5Zm2.3 0v4h1.2v-4H8.8Z" />
+                        </svg>
+                      </button>
+                    )}
+                  </span>
                 </div>
               </div>
             ))}
@@ -1087,7 +1189,6 @@ export function Workspace({
                 {selectedNames.length
                   ? `${selectedNames.length} 项已选`
                   : "未选择"}
-                {" · Ctrl/⌘ 点击多选 · Shift 连续选择 · Ctrl/⌘+A 全选 · 点空白取消"}
               </b>
             </div>
           </div>
@@ -1312,6 +1413,67 @@ export function Workspace({
           onClose={() => setUploadDefaults(null)}
           onConfirm={confirmUpload}
         />
+      )}
+
+      {hardwareServers.length > 0 && (
+        <div className="hardware-floating-layer">
+          {hardwareServers.map((server) => (
+            <ServerHardwareCard
+              key={server.id}
+              server={server}
+              onClose={() =>
+                setHardwareServerIds((current) =>
+                  current.filter((id) => id !== server.id),
+                )
+              }
+            />
+          ))}
+        </div>
+      )}
+
+      {serverToDelete && (
+        <Modal
+          title="删除固定服务器"
+          width={420}
+          onClose={closeDeleteServerDialog}
+          footer={
+            <>
+              <button
+                className="btn"
+                type="button"
+                disabled={deletingServer}
+                onClick={closeDeleteServerDialog}
+              >
+                取消
+              </button>
+              <button
+                className="btn danger"
+                type="button"
+                disabled={deletingServer}
+                onClick={() => void confirmDeleteServer()}
+              >
+                {deletingServer ? "删除中…" : "确认删除"}
+              </button>
+            </>
+          }
+        >
+          <div className="tip">将永久删除以下固定服务器配置：</div>
+          <div className="row">
+            <label>服务器</label>
+            <input
+              value={`${serverToDelete.name} · ${serverToDelete.user}@${serverToDelete.host}:${serverToDelete.port}`}
+              disabled
+            />
+          </div>
+          <div className="tip">
+            删除后会断开当前连接，后续登录不再自动连接；正在使用该服务器的文件面板会切回主服务器。
+          </div>
+          <div className="form-feedback" role="alert">
+            {deleteServerError && (
+              <span className="err">× {deleteServerError}</span>
+            )}
+          </div>
+        </Modal>
       )}
 
       {logoutOpen && (

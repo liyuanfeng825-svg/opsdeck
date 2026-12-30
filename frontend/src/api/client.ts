@@ -21,6 +21,7 @@ import type {
   RenameResp,
   RestoreResp,
   ServerListResp,
+  ServerHardwareSnapshot,
   TestServerReq,
   TestServerResp,
   TransferCreateResp,
@@ -124,6 +125,14 @@ export async function refreshServers(): Promise<ServerListResp> {
   });
 }
 
+export function getServerHardware(
+  serverId: string,
+): Promise<ServerHardwareSnapshot> {
+  return request<ServerHardwareSnapshot>(
+    `/api/servers/${encodeURIComponent(serverId)}/hardware`,
+  );
+}
+
 export function addServer(req: AddServerReq): Promise<AddServerResp> {
   return request<AddServerResp>("/api/servers", {
     method: "POST",
@@ -135,6 +144,15 @@ export function reconnectServer(serverId: string): Promise<AddServerResp> {
   return request<AddServerResp>(
     `/api/servers/${encodeURIComponent(serverId)}/reconnect`,
     { method: "POST" },
+  );
+}
+
+export function deleteServer(
+  serverId: string,
+): Promise<{ id: string; status: string }> {
+  return request<{ id: string; status: string }>(
+    `/api/servers/${encodeURIComponent(serverId)}`,
+    { method: "DELETE" },
   );
 }
 
