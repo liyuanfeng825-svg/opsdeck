@@ -20,6 +20,7 @@ import {
 import type {
   ArchiveTask,
   DirectDownloadStatus,
+  TransferOperation,
   TransferReq,
   TransferTask,
 } from "../types/api";
@@ -33,6 +34,11 @@ import type {
   PaneKey,
 } from "../types/workspace";
 import { errorText } from "../utils/format";
+import {
+  nextTransferSequence,
+  persistTransferQueue,
+  restoreTransferQueue,
+} from "../utils/transferPersistence";
 
 export function isTransferActive(task: ActiveTransferStatus): boolean {
   return (
@@ -53,6 +59,7 @@ export function isTransferTerminal(task: ActiveTransferStatus): boolean {
 }
 
 interface UseTransferQueueOptions {
+  sessionId: string;
   panelsRef: RefObject<Record<PaneKey, FilePanel>>;
   loadPane: (key: PaneKey, source: string, path: string) => Promise<void>;
   serverName: (source: string) => string;
@@ -91,23 +98,98 @@ function transferActionLabel(task: TransferTask): string {
   return "复制";
 }
 
+function serverTransferUpdate(
+  task: TransferTask,
+  operation: TransferOperation,
+  stopping: boolean,
+): Partial<ActiveTransferStatus> {
+  const actionLabel = operation === "move" ? "移动" : "复制";
+  const terminal =
+    task.status === "success" ||
+    task.status === "failed" ||
+    task.status === "cancelled";
+  return {
+    status:
+      task.status === "cancelled"
+        ? "cancelled"
+        : stopping && !terminal
+          ? "cancelling"
+          : task.status === "failed"
+            ? "failed"
+            : task.status === "success"
+              ? "success"
+              : "uploading",
+    doneBytes: task.doneBytes,
+    totalBytes: task.totalBytes,
+    route: task.route,
+    routeReason: task.routeReason,
+    stage: task.stage,
+    message:
+      task.status === "queued"
+        ? "正在准备传输"
+        : task.status === "transferring"
+          ? stopping
+            ? "正在停止传输…"
+            : task.stage === "packing"
+              ? "正在源服务器打包压缩…"
+              : task.stage === "transferring"
+                ? task.route === "direct"
+                  ? "正在直连传输压缩包…"
+                  : ""
+                : task.stage === "unpacking"
+                  ? "正在目标服务器解压…"
+                  : ""
+          : task.status === "cancelled"
+            ? "传输已停止"
+            : `${actionLabel}${task.status === "success" ? "完成" : "失败"}`,
+  };
+}
+
+function archiveTaskUpdate(
+  task: ArchiveTask,
+): Partial<ActiveTransferStatus> {
+  return {
+    status:
+      task.status === "queued" || task.status === "running"
+        ? "uploading"
+        : task.status,
+    progress: task.progress,
+    doneBytes: task.doneBytes,
+    totalBytes: task.totalBytes,
+    message: task.message,
+  };
+}
+
 export function useTransferQueue({
+  sessionId,
   panelsRef,
   loadPane,
   serverName,
   addLog,
   setNotice,
 }: UseTransferQueueOptions) {
+  const [initialTransfers] = useState<ActiveTransferStatus[]>(() =>
+    restoreTransferQueue(window.sessionStorage, sessionId),
+  );
   const [activeTransfers, setActiveTransfers] = useState<
     ActiveTransferStatus[]
-  >([]);
+  >(initialTransfers);
   const [transferClock, setTransferClock] = useState(() => Date.now());
-  const transferSequence = useRef(0);
+  const transferSequence = useRef(nextTransferSequence(initialTransfers));
   const stoppingTransferIds = useRef(new Set<string>());
   const activeUploadRuns = useRef(new Map<string, ActiveUploadRun>());
   const activeDownloadRuns = useRef(new Map<string, ActiveDownloadRun>());
+  const restoreStarted = useRef(false);
 
   const hasActiveTransfers = activeTransfers.some(isTransferActive);
+  useEffect(() => {
+    persistTransferQueue(
+      window.sessionStorage,
+      sessionId,
+      activeTransfers,
+    );
+  }, [activeTransfers, sessionId]);
+
   useEffect(() => {
     if (!hasActiveTransfers) {
       return;
@@ -227,6 +309,87 @@ export function useTransferQueue({
     setNotice({ kind: "error", text: message });
   };
 
+  const monitorDownload = async (run: ActiveDownloadRun) => {
+    let failures = 0;
+    try {
+      while (!run.finalized) {
+        let progress: DirectDownloadStatus;
+        try {
+          progress = await getDirectDownloadStatus(
+            run.source,
+            run.downloadId,
+          );
+          failures = 0;
+        } catch (error) {
+          if (
+            error instanceof ApiClientError &&
+            (error.code === 1001 || error.code === 1002)
+          ) {
+            throw error;
+          }
+          failures += 1;
+          if (run.finalized) {
+            return;
+          }
+          const reason = errorText(error, "无法读取下载状态");
+          updateTransferStatus(run.runId, {
+            message: run.stopping
+              ? `正在停止下载；状态刷新失败：${reason}`
+              : `状态刷新失败，浏览器下载仍在继续：${reason}`,
+          });
+          const delay = Math.min(
+            3_000,
+            500 * 2 ** Math.min(failures - 1, 3),
+          );
+          await new Promise((resolve) =>
+            window.setTimeout(resolve, delay),
+          );
+          continue;
+        }
+        if (run.finalized) {
+          return;
+        }
+        if (
+          progress.status === "success" ||
+          progress.status === "cancelled" ||
+          progress.status === "expired"
+        ) {
+          finalizeDownloadRun(run, progress);
+          return;
+        }
+        updateTransferStatus(run.runId, {
+          status: run.stopping ? "cancelling" : "uploading",
+          doneBytes: progress.doneBytes,
+          totalBytes: progress.totalBytes,
+          message: run.stopping
+            ? "正在停止下载…"
+            : progress.status === "ready"
+              ? "等待浏览器开始下载"
+              : "",
+        });
+        await new Promise((resolve) => window.setTimeout(resolve, 500));
+      }
+    } catch (error) {
+      if (run.finalized) {
+        return;
+      }
+      run.finalized = true;
+      activeDownloadRuns.current.delete(run.runId);
+      const message = errorText(error, "读取下载状态失败");
+      updateTransferStatus(run.runId, {
+        status: "failed",
+        message,
+      });
+      addLog(
+        "下载",
+        run.label,
+        "failed",
+        `${run.remoteLocation}；${message}`,
+      );
+      setNotice({ kind: "error", text: message });
+    }
+  };
+
   const enqueueTransfer = async (
     req: TransferReq,
     names: string[],
@@ -252,6 +415,10 @@ export function useTransferQueue({
       startedAt: Date.now(),
       status: "uploading",
       message: "正在准备传输",
+      refreshPanes: [
+        { pane: sourcePane, source: from.source, path: from.path },
+        { pane: targetPane, source: targetSource, path: targetPath },
+      ],
     });
     const updateStatus = (next: Partial<ActiveTransferStatus>) => {
       updateTransferStatus(runId, next);
@@ -263,45 +430,13 @@ export function useTransferQueue({
       const task = await pollUntilTerminal(
         () => getTransfer(created.taskId),
         (nextTask) => {
-          const terminal =
-            nextTask.status === "success" ||
-            nextTask.status === "failed" ||
-            nextTask.status === "cancelled";
-          updateStatus({
-            status:
-              nextTask.status === "cancelled"
-                ? "cancelled"
-                : stoppingTransferIds.current.has(created.taskId) && !terminal
-                  ? "cancelling"
-                  : nextTask.status === "failed"
-                    ? "failed"
-                    : nextTask.status === "success"
-                      ? "success"
-                      : "uploading",
-            doneBytes: nextTask.doneBytes,
-            totalBytes: nextTask.totalBytes,
-            route: nextTask.route,
-            routeReason: nextTask.routeReason,
-            stage: nextTask.stage,
-            message:
-              nextTask.status === "queued"
-                ? "正在准备传输"
-                : nextTask.status === "transferring"
-                  ? stoppingTransferIds.current.has(created.taskId)
-                    ? "正在停止传输…"
-                    : nextTask.stage === "packing"
-                      ? "正在源服务器打包压缩…"
-                      : nextTask.stage === "transferring"
-                        ? nextTask.route === "direct"
-                          ? "正在直连传输压缩包…"
-                          : ""
-                        : nextTask.stage === "unpacking"
-                          ? "正在目标服务器解压…"
-                          : ""
-                  : nextTask.status === "cancelled"
-                    ? "传输已停止"
-                    : `${action}${nextTask.status === "success" ? "完成" : "失败"}`,
-          });
+          updateStatus(
+            serverTransferUpdate(
+              nextTask,
+              req.operation,
+              stoppingTransferIds.current.has(created.taskId),
+            ),
+          );
         },
       );
       const failedItems = task.items.filter(
@@ -406,6 +541,9 @@ export function useTransferQueue({
       startedAt: Date.now(),
       status: "uploading",
       message: "正在准备下载",
+      source: source.source,
+      remoteLocation,
+      filename: names[0],
     });
     try {
       onStarted?.();
@@ -436,87 +574,11 @@ export function useTransferQueue({
       updateTransferStatus(runId, {
         status: "uploading",
         downloadId: downloaded.downloadId,
+        filename: downloaded.filename,
         totalBytes: downloaded.size,
         message: "等待浏览器开始下载",
       });
-
-      const monitorDownload = async () => {
-        let failures = 0;
-        try {
-          while (!run.finalized) {
-            let progress: DirectDownloadStatus;
-            try {
-              progress = await getDirectDownloadStatus(
-                run.source,
-                run.downloadId,
-              );
-              failures = 0;
-            } catch (error) {
-              if (
-                error instanceof ApiClientError &&
-                (error.code === 1001 || error.code === 1002)
-              ) {
-                throw error;
-              }
-              failures += 1;
-              if (run.finalized) {
-                return;
-              }
-              const reason = errorText(error, "无法读取下载状态");
-              updateTransferStatus(runId, {
-                message: run.stopping
-                  ? `正在停止下载；状态刷新失败：${reason}`
-                  : `状态刷新失败，浏览器下载仍在继续：${reason}`,
-              });
-              const delay = Math.min(
-                3_000,
-                500 * 2 ** Math.min(failures - 1, 3),
-              );
-              await new Promise((resolve) =>
-                window.setTimeout(resolve, delay),
-              );
-              continue;
-            }
-            if (run.finalized) {
-              return;
-            }
-            if (
-              progress.status === "success" ||
-              progress.status === "cancelled" ||
-              progress.status === "expired"
-            ) {
-              finalizeDownloadRun(run, progress);
-              return;
-            }
-            updateTransferStatus(runId, {
-              status: run.stopping ? "cancelling" : "uploading",
-              doneBytes: progress.doneBytes,
-              totalBytes: progress.totalBytes,
-              message: run.stopping
-                ? "正在停止下载…"
-                : progress.status === "ready"
-                  ? "等待浏览器开始下载"
-                  : "",
-            });
-            await new Promise((resolve) => window.setTimeout(resolve, 500));
-          }
-        } catch (error) {
-          if (run.finalized) {
-            return;
-          }
-          run.finalized = true;
-          activeDownloadRuns.current.delete(runId);
-          const message = errorText(error, "读取下载状态失败");
-          updateTransferStatus(runId, {
-            status: "failed",
-            message,
-          });
-          addLog("下载", label, "failed", `${remoteLocation}；${message}`);
-          setNotice({ kind: "error", text: message });
-        }
-      };
-
-      void monitorDownload();
+      void monitorDownload(run);
     } catch (error) {
       const message = errorText(error, "下载失败");
       updateTransferStatus(runId, {
@@ -552,6 +614,9 @@ export function useTransferQueue({
       : files.length === 1
         ? files[0].name
         : `${files[0].name} 等 ${files.length} 个文件`;
+    const targetPane = (
+      Object.entries(panelsRef.current) as [PaneKey, FilePanel][]
+    ).find(([, panel]) => panel.source === targetSource)?.[0];
     addTransferStatus({
       runId,
       action: "upload",
@@ -561,6 +626,16 @@ export function useTransferQueue({
       startedAt: Date.now(),
       status: "uploading",
       message: "正在准备上传",
+      source: targetSource,
+      refreshPanes: targetPane
+        ? [
+            {
+              pane: targetPane,
+              source: targetSource,
+              path: targetPath,
+            },
+          ]
+        : undefined,
     });
     const updateStatus = (next: Partial<ActiveTransferStatus>) => {
       updateTransferStatus(runId, next);
@@ -571,9 +646,6 @@ export function useTransferQueue({
         message: "上传已暂停，可随时继续",
       });
     });
-    const targetPane = (
-      Object.entries(panelsRef.current) as [PaneKey, FilePanel][]
-    ).find(([, panel]) => panel.source === targetSource)?.[0];
 
     const controller = new AbortController();
     let uploadId = "";
@@ -888,6 +960,13 @@ export function useTransferQueue({
       startedAt: Date.now(),
       status: "uploading",
       message: options.initialMessage,
+      refreshPanes: [
+        {
+          pane: options.pane,
+          source: options.panel.source,
+          path: options.panel.path,
+        },
+      ],
     });
 
     void (async () => {
@@ -903,16 +982,7 @@ export function useTransferQueue({
         const task = await pollUntilTerminal(
           () => getArchiveTask(created.taskId),
           (nextTask) => {
-            updateTransferStatus(runId, {
-              status:
-                nextTask.status === "queued" || nextTask.status === "running"
-                  ? "uploading"
-                  : nextTask.status,
-              progress: nextTask.progress,
-              doneBytes: nextTask.doneBytes,
-              totalBytes: nextTask.totalBytes,
-              message: nextTask.message,
-            });
+            updateTransferStatus(runId, archiveTaskUpdate(nextTask));
           },
         );
         if (task.status === "success" || task.status === "cancelled") {
@@ -1044,6 +1114,257 @@ export function useTransferQueue({
         `已将 ${archiveName} 解压到 ${task.outputPath ?? outputPath}`,
     });
   };
+
+  const refreshStoredPanes = async (
+    refreshPanes: ActiveTransferStatus["refreshPanes"],
+  ) => {
+    for (const target of refreshPanes ?? []) {
+      const current = panelsRef.current[target.pane];
+      if (
+        current.source === target.source &&
+        current.path === target.path
+      ) {
+        await loadPane(target.pane, target.source, target.path);
+      }
+    }
+  };
+
+  const recoverDownload = (task: ActiveTransferStatus) => {
+    if (!task.downloadId || !task.source) {
+      return;
+    }
+    const run: ActiveDownloadRun = {
+      runId: task.runId,
+      source: task.source,
+      downloadId: task.downloadId,
+      filename: task.filename ?? task.label,
+      label: task.label,
+      remoteLocation: task.remoteLocation ?? "",
+      stopping: false,
+      finalized: false,
+    };
+    activeDownloadRuns.current.set(task.runId, run);
+    if (task.status === "cancelling") {
+      void stopDownload(task.runId);
+    }
+    void monitorDownload(run);
+  };
+
+  const recoverUpload = async (task: ActiveTransferStatus) => {
+    if (!task.uploadId || !task.source) {
+      updateTransferStatus(task.runId, {
+        status: "failed",
+        message: "页面刷新导致上传中断，请重新选择文件上传",
+      });
+      return;
+    }
+    try {
+      const cleaned = await cancelDirectUpload(task.uploadId, task.source);
+      const serverTask = cleaned.task;
+      if (serverTask.status === "success") {
+        updateTransferStatus(task.runId, {
+          status: "success",
+          doneBytes: serverTask.totalBytes,
+          totalBytes: serverTask.totalBytes,
+          message: "页面刷新前上传已完成",
+        });
+        await refreshStoredPanes(task.refreshPanes);
+        addLog("上传", task.label, "success", "页面刷新前上传已完成");
+        setNotice({
+          kind: "success",
+          text: `上传完成：${task.label}`,
+        });
+        return;
+      }
+      if (serverTask.status === "failed") {
+        updateTransferStatus(task.runId, {
+          status: "failed",
+          doneBytes: serverTask.doneBytes,
+          totalBytes: serverTask.totalBytes,
+          message: "页面刷新导致上传中断，请重新选择文件上传",
+        });
+      } else {
+        updateTransferStatus(task.runId, {
+          status: "cancelled",
+          doneBytes: serverTask.doneBytes,
+          totalBytes: serverTask.totalBytes,
+          message: "页面刷新已中断上传，未完成文件已清理，请重新上传",
+        });
+      }
+      await refreshStoredPanes(task.refreshPanes);
+      addLog(
+        "上传中断",
+        task.label,
+        serverTask.status === "failed" ? "failed" : "info",
+        serverTask.status === "failed"
+          ? "页面刷新导致上传中断"
+          : "页面刷新已中断上传，未完成文件已清理",
+      );
+      setNotice({
+        kind: serverTask.status === "failed" ? "error" : "info",
+        text: `上传已中断：${task.label}，请重新上传`,
+      });
+    } catch (error) {
+      const reason = errorText(error, "服务器清理失败");
+      const message = `页面刷新导致上传中断，服务器清理失败：${reason}`;
+      updateTransferStatus(task.runId, {
+        status: "failed",
+        message,
+      });
+      addLog("上传中断", task.label, "failed", message);
+      setNotice({ kind: "error", text: message });
+    }
+  };
+
+  const recoverServerTransfer = async (task: ActiveTransferStatus) => {
+    if (!task.taskId) {
+      return;
+    }
+    const taskId = task.taskId;
+    const operation: TransferOperation =
+      task.action === "move" ? "move" : "copy";
+    const actionLabel = operation === "move" ? "移动" : "复制";
+    if (task.status === "cancelling") {
+      stoppingTransferIds.current.add(taskId);
+      try {
+        const next = await cancelTransfer(taskId);
+        updateTransferStatus(
+          task.runId,
+          serverTransferUpdate(next, operation, true),
+        );
+      } catch {
+        stoppingTransferIds.current.delete(taskId);
+      }
+    }
+    try {
+      const result = await pollUntilTerminal(
+        () => getTransfer(taskId),
+        (next) => {
+          updateTransferStatus(
+            task.runId,
+            serverTransferUpdate(
+              next,
+              operation,
+              stoppingTransferIds.current.has(taskId),
+            ),
+          );
+        },
+      );
+      stoppingTransferIds.current.delete(taskId);
+      const terminalUpdate = serverTransferUpdate(
+        result,
+        operation,
+        false,
+      );
+      if (result.status === "failed") {
+        const failed = result.items.find((item) => item.status !== "success");
+        terminalUpdate.message = `${actionLabel}失败：${
+          failed?.error ?? "请查看操作日志"
+        }`;
+      }
+      updateTransferStatus(task.runId, terminalUpdate);
+      await refreshStoredPanes(task.refreshPanes);
+      if (result.status === "success") {
+        addLog(actionLabel, task.label, "success", `${actionLabel}完成`);
+        setNotice({
+          kind: "success",
+          text: `${actionLabel}完成：${task.label}`,
+        });
+      } else if (result.status === "cancelled") {
+        addLog(`停止${actionLabel}`, task.label, "info", "传输已停止");
+        setNotice({
+          kind: "info",
+          text: `已停止${actionLabel}：${task.label}`,
+        });
+      } else {
+        const message = terminalUpdate.message ?? `${actionLabel}失败`;
+        addLog(actionLabel, task.label, "failed", message);
+        setNotice({ kind: "error", text: message });
+      }
+    } catch (error) {
+      stoppingTransferIds.current.delete(taskId);
+      const message = errorText(error, "恢复传输状态失败");
+      updateTransferStatus(task.runId, { status: "failed", message });
+      addLog(actionLabel, task.label, "failed", message);
+      setNotice({ kind: "error", text: message });
+    }
+  };
+
+  const recoverArchiveTask = async (task: ActiveTransferStatus) => {
+    if (!task.taskId) {
+      return;
+    }
+    const taskId = task.taskId;
+    const actionLabel = task.action === "compress" ? "压缩" : "解压";
+    if (task.status === "cancelling") {
+      try {
+        const next = await cancelArchiveTask(taskId);
+        updateTransferStatus(task.runId, archiveTaskUpdate(next));
+      } catch {
+        // The polling loop below still observes the authoritative terminal state.
+      }
+    }
+    try {
+      const result = await pollUntilTerminal(
+        () => getArchiveTask(taskId),
+        (next) => {
+          updateTransferStatus(task.runId, archiveTaskUpdate(next));
+        },
+      );
+      updateTransferStatus(task.runId, archiveTaskUpdate(result));
+      if (result.status === "success" || result.status === "cancelled") {
+        await refreshStoredPanes(task.refreshPanes);
+      }
+      if (result.status === "success") {
+        addLog(actionLabel, task.label, "success", result.message);
+        setNotice({
+          kind: "success",
+          text: result.outputPath
+            ? `${actionLabel}完成：${result.outputPath}`
+            : `${actionLabel}完成：${task.label}`,
+        });
+      } else if (result.status === "cancelled") {
+        addLog(
+          `停止${actionLabel}`,
+          task.label,
+          "info",
+          result.message,
+        );
+        setNotice({ kind: "info", text: result.message });
+      } else {
+        addLog(actionLabel, task.label, "failed", result.message);
+        setNotice({ kind: "error", text: result.message });
+      }
+    } catch (error) {
+      const message = errorText(error, `恢复${actionLabel}状态失败`);
+      updateTransferStatus(task.runId, { status: "failed", message });
+      addLog(actionLabel, task.label, "failed", message);
+      setNotice({ kind: "error", text: message });
+    }
+  };
+
+  useEffect(() => {
+    if (restoreStarted.current) {
+      return;
+    }
+    restoreStarted.current = true;
+    for (const task of initialTransfers) {
+      if (!isTransferActive(task)) {
+        continue;
+      }
+      if (task.action === "download") {
+        recoverDownload(task);
+      } else if (task.action === "upload") {
+        void recoverUpload(task);
+      } else if (task.action === "copy" || task.action === "move") {
+        void recoverServerTransfer(task);
+      } else {
+        void recoverArchiveTask(task);
+      }
+    }
+    // Recovery runs once for the queue restored at mount.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTransfers]);
 
   return {
     activeTransfers,

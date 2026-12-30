@@ -47,6 +47,7 @@ import {
   updateFileSelection,
 } from "../utils/fileSelection";
 import { currentTime, errorText, joinPath } from "../utils/format";
+import { resolveDefaultRightPaneSource } from "../utils/paneDefaults";
 import { validateEntryName } from "../utils/pathValidation";
 import { AddServerModal } from "./AddServerModal";
 import { ExtractZipModal } from "./ExtractZipModal";
@@ -235,6 +236,8 @@ export function Workspace({
     right: null,
   });
   const panelsRef = useRef(panels);
+  const manualPaneSelection = useRef(false);
+  const defaultRightSelectionDone = useRef(false);
 
   useEffect(() => {
     panelsRef.current = panels;
@@ -337,6 +340,37 @@ export function Workspace({
     void loadPane("right", session.server.id, "/");
   }, [loadPane, session.server.id]);
 
+  useEffect(() => {
+    if (defaultRightSelectionDone.current || manualPaneSelection.current) {
+      return;
+    }
+    const resolution = resolveDefaultRightPaneSource(
+      session.server.id,
+      servers,
+      loading,
+    );
+    if (!resolution.settled) {
+      return;
+    }
+    defaultRightSelectionDone.current = true;
+    const secondarySource = resolution.source;
+    if (!secondarySource) {
+      return;
+    }
+    if (panelsRef.current.right.source !== session.server.id) {
+      return;
+    }
+    setPanels((current) =>
+      current.right.source === session.server.id
+        ? {
+            ...current,
+            right: createPanel(secondarySource),
+          }
+        : current,
+    );
+    void loadPane("right", secondarySource, "/");
+  }, [loadPane, loading, servers, session.server.id]);
+
   const {
     activeTransfers,
     transferClock,
@@ -352,6 +386,7 @@ export function Workspace({
     compressSelected,
     extractSelected,
   } = useTransferQueue({
+    sessionId: session.sessionId,
     panelsRef,
     loadPane,
     serverName,
@@ -360,6 +395,7 @@ export function Workspace({
   });
 
   const changeSource = (key: PaneKey, source: string) => {
+    manualPaneSelection.current = true;
     setActivePane(key);
     setTerminalServerRequest({ serverId: source, nonce: Date.now() });
     setPanels((current) => ({
@@ -614,11 +650,10 @@ export function Workspace({
     });
   };
 
-  const openDownload = () => {
-    const candidateKeys: PaneKey[] = [
-      activePane,
-      activePane === "left" ? "right" : "left",
-    ];
+  const openDownload = (preferredPane?: PaneKey) => {
+    const candidateKeys: PaneKey[] = preferredPane
+      ? [preferredPane]
+      : [activePane, activePane === "left" ? "right" : "left"];
     const sourceKey = candidateKeys.find(
       (key) => panels[key].selected.size > 0,
     );
@@ -767,6 +802,13 @@ export function Workspace({
                 pane: fileMenu.pane,
                 names: [onlyEntry.name],
               }),
+          });
+        }
+        if (selectedEntries.length) {
+          items.push({
+            id: "download",
+            label: "下载…",
+            onSelect: () => openDownload(fileMenu.pane),
           });
         }
         if (onlyEntry?.type === "file" && /\.zip$/i.test(onlyEntry.name)) {
@@ -964,7 +1006,11 @@ export function Workspace({
               <button className="btn" type="button" onClick={openUpload}>
                 ↑ 上传
               </button>
-              <button className="btn" type="button" onClick={openDownload}>
+              <button
+                className="btn"
+                type="button"
+                onClick={() => openDownload()}
+              >
                 ↓ 下载
               </button>
               <button

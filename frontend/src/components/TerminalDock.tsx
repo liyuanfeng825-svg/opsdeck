@@ -705,7 +705,7 @@ export function TerminalDock({
           </button>
         </div>
         <div className="spacer" />
-        {!nativeFullscreen && (
+        {!nativeFullscreen && (!bottomCollapsed || maximized) && (
           <button
             className="btn ghost terminal-window-button"
             type="button"

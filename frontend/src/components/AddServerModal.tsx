@@ -24,12 +24,12 @@ export function AddServerModal({ onClose, onAdded }: AddServerModalProps) {
   const [host, setHost] = useState("");
   const [port, setPort] = useState("22");
   const [user, setUser] = useState("root");
-  const [authMode, setAuthMode] = useState<AuthMode>("reuse");
+  const [authMode, setAuthMode] = useState<AuthMode>("own");
   const [credentialType, setCredentialType] =
     useState<CredentialType>("password");
   const [password, setPassword] = useState("");
   const [privateKey, setPrivateKey] = useState("");
-  const [note, setNote] = useState("生产节点");
+  const [note, setNote] = useState("");
   const [saveAsFixed, setSaveAsFixed] = useState(false);
   const [testState, setTestState] = useState<TestState>({ type: "idle" });
   const [saving, setSaving] = useState(false);
@@ -184,26 +184,26 @@ export function AddServerModal({ onClose, onAdded }: AddServerModalProps) {
             <input
               type="radio"
               name="auth-mode"
-              checked={authMode === "reuse"}
-              onChange={() => setAuthMode("reuse")}
-            />
-            复用主连接凭据
-          </label>
-          <label>
-            <input
-              type="radio"
-              name="auth-mode"
               checked={authMode === "own"}
               onChange={() => setAuthMode("own")}
             />
             独立凭据
           </label>
+          <label>
+            <input
+              type="radio"
+              name="auth-mode"
+              checked={authMode === "reuse"}
+              onChange={() => setAuthMode("reuse")}
+            />
+            复用主连接凭据
+          </label>
         </div>
-        <div className="tip">
-          {authMode === "reuse"
-            ? "复用：沿用登录主服务器时填写的账号与认证信息。"
-            : "独立：仅为这台服务器保存本次填写的认证信息。"}
-        </div>
+        {authMode === "reuse" && (
+          <div className="tip">
+            沿用登录主服务器时填写的账号与认证信息。
+          </div>
+        )}
       </div>
 
       {authMode === "own" && (
@@ -265,7 +265,6 @@ export function AddServerModal({ onClose, onAdded }: AddServerModalProps) {
       </div>
 
       <div className="row">
-        <label>保存方式</label>
         <div className="checks">
           <label>
             <input
@@ -273,13 +272,8 @@ export function AddServerModal({ onClose, onAdded }: AddServerModalProps) {
               checked={saveAsFixed}
               onChange={(event) => setSaveAsFixed(event.target.checked)}
             />
-            保存为固定配置，登录主服务器后自动连接
+            保存为固定配置
           </label>
-        </div>
-        <div className="tip">
-          {saveAsFixed
-            ? "该服务器会加密保存配置，以后随主服务器登录自动连接。"
-            : "不勾选时仅加入当前登录会话，注销后不会保留。"}
         </div>
       </div>
 

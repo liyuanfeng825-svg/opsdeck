@@ -18,6 +18,7 @@ import {
   selectAllFileEntries,
   updateFileSelection,
 } from "../src/utils/fileSelection.ts";
+import { resolveDefaultRightPaneSource } from "../src/utils/paneDefaults.ts";
 import { formatServerLabel } from "../src/utils/serverLabel.ts";
 
 test("fallbackSha256Hex and sha256Hex match Node crypto SHA-256", async () => {
@@ -132,5 +133,42 @@ test("formatServerLabel avoids duplicating host suffixes", () => {
   assert.equal(
     formatServerLabel({ name: "10.0.0.1", host: "10.0.0.1" }),
     "10.0.0.1",
+  );
+});
+
+test("default file pane picks the first connected secondary server", () => {
+  const servers = [
+    { id: "main", status: "connected" as const },
+    { id: "secondary-pending", status: "connecting" as const },
+    { id: "secondary", status: "connected" as const },
+    { id: "third", status: "connected" as const },
+  ];
+
+  assert.deepEqual(resolveDefaultRightPaneSource("main", servers, false), {
+    settled: true,
+    source: "secondary",
+  });
+  assert.deepEqual(
+    resolveDefaultRightPaneSource("main", servers, true),
+    { settled: false, source: null },
+  );
+  assert.deepEqual(
+    resolveDefaultRightPaneSource("main", [
+      { id: "main", status: "connected" },
+      { id: "secondary-pending", status: "connecting" },
+      { id: "secondary-failed", status: "failed" },
+    ]),
+    { settled: false, source: null },
+  );
+  assert.deepEqual(
+    resolveDefaultRightPaneSource(
+      "main",
+      [
+        { id: "main", status: "connected" },
+        { id: "secondary-failed", status: "failed" },
+      ],
+      false,
+    ),
+    { settled: true, source: null },
   );
 });
