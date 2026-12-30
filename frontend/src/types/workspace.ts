@@ -52,10 +52,20 @@ export interface ActiveTransferStatus {
   uploadId?: string;
   downloadId?: string;
   taskId?: string;
+  source?: string;
+  remoteLocation?: string;
+  filename?: string;
+  refreshPanes?: TransferPaneRefresh[];
   route?: "direct" | "relay";
   routeReason?: string;
   stage?: "packing" | "transferring" | "unpacking";
   progress?: number;
+}
+
+export interface TransferPaneRefresh {
+  pane: PaneKey;
+  source: string;
+  path: string;
 }
 
 export interface ActiveUploadRun {

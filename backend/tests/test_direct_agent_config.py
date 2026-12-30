@@ -97,6 +97,7 @@ class AgentRunner:
     def __init__(self, sftp: MemorySFTP) -> None:
         self.sftp = sftp
         self.listening = False
+        self.systemd_available = True
         self.service_actions = 0
         self.commands: list[str] = []
 
@@ -131,7 +132,9 @@ class AgentRunner:
         if "systemctl --user daemon-reload" in command:
             self.service_actions += 1
             self.listening = True
-            return RemoteCommandResult(0, "systemd\n")
+            if self.systemd_available:
+                return RemoteCommandResult(0, "systemd\n")
+            return RemoteCommandResult(0, "standalone:123\n")
         raise AssertionError(f"unexpected command: {command}")
 
 
@@ -303,6 +306,38 @@ class DirectAgentConfigTests(unittest.TestCase):
         self.assertTrue(repaired.restarted)
         self.assertEqual(self.runner.service_actions, 2)
         self.assertTrue(self.runner.listening)
+
+    def test_standalone_start_uses_python_for_crlf_agent(self) -> None:
+        self.source.write_bytes(
+            b"#!/usr/bin/env python3\r\n"
+            b"print('agent')\r\n"
+        )
+        self.runner.systemd_available = False
+        provisioner = DirectAgentProvisioner(
+            runner=self.runner,  # type: ignore[arg-type]
+            source_path=self.source,
+        )
+
+        result = provisioner.ensure_server(
+            self.session,
+            "srv-main",
+        )
+
+        self.assertTrue(result.changed)
+        action = next(
+            command
+            for command in self.runner.commands
+            if "systemctl --user daemon-reload" in command
+        )
+        binary_path = f"/home/tester/{AGENT_RELATIVE_PATH}"
+        self.assertIn(
+            f"nohup setsid python3 {binary_path} serve",
+            action,
+        )
+        self.assertIn(
+            f"nohup python3 {binary_path} serve",
+            action,
+        )
 
 
 if __name__ == "__main__":

@@ -65,6 +65,10 @@ class ExecutionService:
         self._lock = RLock()
 
     @staticmethod
+    def _normalize_line_endings(content: str) -> str:
+        return content.replace("\r\n", "\n").replace("\r", "\n")
+
+    @staticmethod
     def _normalize_scripts(req: ExecBatchReq) -> list[ExecScript]:
         if req.mode == "cmd":
             command = (req.cmd or "").strip()
@@ -73,12 +77,18 @@ class ExecutionService:
             return [
                 ExecScript(
                     name="command.sh",
-                    content=command.rstrip("\r\n") + "\n",
+                    content=(
+                        ExecutionService._normalize_line_endings(command).rstrip(
+                            "\n"
+                        )
+                        + "\n"
+                    ),
                 )
             ]
 
         if not req.scripts:
             raise ApiError(ErrorCode.PATH_INVALID, "请至少选择一个 Bash 文件")
+        normalized: list[ExecScript] = []
         for script in req.scripts:
             lowered = script.name.lower()
             if not lowered.endswith((".sh", ".bash")):
@@ -91,7 +101,16 @@ class ExecutionService:
                     ErrorCode.PATH_INVALID,
                     f"{script.name} 包含非法字符",
                 )
-        return req.scripts
+            normalized.append(
+                script.model_copy(
+                    update={
+                        "content": ExecutionService._normalize_line_endings(
+                            script.content
+                        )
+                    }
+                )
+            )
+        return normalized
 
     def create(
         self,
@@ -221,23 +240,32 @@ class ExecutionService:
                 f"marker() {{ printf '\\036OPSDK:{task.nonce}|{task.batch_id}|"
                 f"%s|%s|%s\\037\\n' \"$1\" \"$2\" \"$3\"; }}"
             ),
+            "script_indices=("
+            + " ".join(str(index) for index in range(1, len(scripts) + 1))
+            + ")",
+            "script_paths=(",
         ]
-        for index, (_, remote_path) in enumerate(zip(scripts, paths), start=1):
-            lines.extend(
-                [
-                    f"marker script_start {index} 0",
-                    (
-                        f"timeout --signal=TERM --kill-after=3s "
-                        f"{timeout_sec}s bash {shlex.quote(remote_path)}"
-                    ),
-                    "rc=$?",
-                    f"marker script_result {index} \"$rc\"",
-                    "if [ \"$rc\" -ne 0 ]; then",
-                    "  final_rc=\"$rc\"",
-                    "  break",
-                    "fi",
-                ]
-            )
+        lines.extend(f"  {shlex.quote(path)}" for path in paths)
+        lines.extend(
+            [
+                ")",
+                'for slot in "${!script_indices[@]}"; do',
+                '  index="${script_indices[$slot]}"',
+                '  remote_path="${script_paths[$slot]}"',
+                '  marker script_start "$index" 0',
+                (
+                    "  timeout --signal=TERM --kill-after=3s "
+                    f"{timeout_sec}s bash \"$remote_path\""
+                ),
+                "  rc=$?",
+                '  marker script_result "$index" "$rc"',
+                '  if [ "$rc" -ne 0 ]; then',
+                '    final_rc="$rc"',
+                "    break",
+                "  fi",
+                "done",
+            ]
+        )
         lines.extend(
             [
                 "marker server_done 0 \"$final_rc\"",
